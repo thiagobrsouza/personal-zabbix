@@ -1,0 +1,50 @@
+zabbix_export:
+  version: '6.2'
+  date: '2026-07-10T18:57:22Z'
+  template_groups:
+    -
+      uuid: 389104aee84c4418980f60c620c690fe
+      name: 'Templates AR-IT'
+  templates:
+    -
+      uuid: 8c676b16f4874460b964cd68b21e21cb
+      template: 'Windows Update Events'
+      name: 'Windows Update Events'
+      groups:
+        -
+          name: 'Templates AR-IT'
+      items:
+        -
+          uuid: d85c3004f0f947379514e55298fcf18b
+          name: 'Atualizações Importantes Pendentes'
+          key: win.updates.pending.important
+          delay: 6h
+          history: 30d
+          tags:
+            -
+              tag: Atualizações
+              value: Importantes
+          triggers:
+            -
+              uuid: 6fabcbb7fd69412899c66446768cd578
+              expression: 'last(/Windows Update Events/win.updates.pending.important)>0'
+              name: 'Atualizações importantes a instalar'
+              priority: AVERAGE
+              manual_close: 'YES'
+        -
+          uuid: 89b405b5e59d453a8af65409916f8660
+          name: 'Reboot Necessário após Atualização'
+          key: win.updates.reboot.required
+          delay: 30m
+          history: 30d
+          tags:
+            -
+              tag: Reboot
+              value: Necessário
+          triggers:
+            -
+              uuid: b98bb220a6c94fd49bb6f4b7cd93b4fb
+              expression: 'last(/Windows Update Events/win.updates.reboot.required)=1'
+              name: 'Necessário reiniciar servidor pós atualização'
+              priority: HIGH
+              manual_close: 'YES'
