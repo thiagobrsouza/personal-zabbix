@@ -1,0 +1,551 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+    - uuid: 541c2e4fc9b64cb2a041b92564104e5c
+      name: Templates/Storage
+  templates:
+    - uuid: f6188db450d747158923ca255ce0a6bc
+      template: 'Dell Compellent SC Series by HTTP'
+      name: 'Dell Compellent SC Series by HTTP'
+      description: |
+        Monitoramento de Dell Compellent SC Series via API REST do Dell Storage
+        Manager (DSM) / Unisphere Central Data Collector (porta padrao 3033).
+        
+        Nao usa a API da array diretamente: todas as chamadas passam pelo Data
+        Collector, autenticando com HTTP Basic Auth e reaproveitando o cookie
+        de sessao durante a coleta.
+        
+        Configure os macros {$DSM.API.*} no host antes de vincular o template.
+        
+        Testado contra DSM 07.04.21.004 / API 5.2 em 08/2026.
+      groups:
+        - name: Templates/Storage
+      items:
+        - uuid: 019d76bc0772471ca31ee97b51fa9afc
+          name: 'DSM: Get data'
+          type: SCRIPT
+          key: dsm.data.get
+          delay: 5m
+          history: 7d
+          value_type: TEXT
+          trends: '0'
+          params: |
+            var scheme  = '{$DSM.API.SCHEME}',
+                host    = '{$DSM.API.HOST}',
+                port    = '{$DSM.API.PORT}',
+                version = '{$DSM.API.VERSION}',
+                user    = '{$DSM.API.USERNAME}',
+                pass    = '{$DSM.API.PASSWORD}',
+                baseURL = scheme + '://' + host + ':' + port + '/api/rest/';
+            
+            var request = new HttpRequest();
+            request.addHeader('Content-Type: application/json; charset=utf-8');
+            request.addHeader('Accept: application/json');
+            request.addHeader('x-dell-api-version: ' + version);
+            request.setHttpAuth(1, user, pass); // CURLAUTH_BASIC
+            
+            function apiGet(path) {
+                var resp = request.get(baseURL + path);
+                if (request.getStatus() < 200 || request.getStatus() >= 300) {
+                    throw 'GET ' + path + ' falhou: HTTP ' + request.getStatus() + ' - ' + resp;
+                }
+                return JSON.parse(resp);
+            }
+            
+            function apiPost(path, payload) {
+                var resp = request.post(baseURL + path, JSON.stringify(payload || {}));
+                if (request.getStatus() < 200 || request.getStatus() >= 300) {
+                    throw 'POST ' + path + ' falhou: HTTP ' + request.getStatus() + ' - ' + resp;
+                }
+                return resp ? JSON.parse(resp) : {};
+            }
+            
+            function bytesToNumber(str) {
+                if (!str) { return 0; }
+                return parseInt(str.split(' ')[0], 10);
+            }
+            
+            try {
+                var conn = apiPost('ApiConnection/Login', {});
+                var connId = conn.instanceId;
+            
+                var scArrays = apiGet('ApiConnection/ApiConnection/' + connId + '/StorageCenterList');
+                var allTiers = apiPost('StorageCenter/ScDiskFolderTier/GetList', {});
+            
+                var result = { storageCenters: [] };
+            
+                for (var i = 0; i < scArrays.length; i++) {
+                    var sc = scArrays[i];
+                    var scId = sc.instanceId;
+            
+                    var alerts = apiGet('StorageCenter/StorageCenter/' + scId + '/ActiveAlertList');
+                    var criticalAlerts = [];
+                    for (var a = 0; a < alerts.length; a++) {
+                        if (alerts[a].alertStatus === 'Down' || alerts[a].alertStatus === 'Degraded') {
+                            criticalAlerts.push({
+                                id: alerts[a].instanceId,
+                                status: alerts[a].alertStatus,
+                                category: alerts[a].category,
+                                message: alerts[a].message,
+                                source: alerts[a].sourceName,
+                                createTime: alerts[a].createTime,
+                                acknowledged: alerts[a].acknowledged
+                            });
+                        }
+                    }
+            
+                    var tiers = [];
+                    for (var t = 0; t < allTiers.length; t++) {
+                        if (allTiers[t].scName !== sc.name) { continue; }
+                        var tierId = allTiers[t].instanceId;
+                        var usage = apiGet('StorageCenter/ScDiskFolderTier/' + tierId + '/StorageUsage');
+            
+                        var total = bytesToNumber(usage.totalSpace);
+                        var allocated = bytesToNumber(usage.allocatedSpace);
+                        var free = bytesToNumber(usage.freeSpace);
+            
+                        tiers.push({
+                            name: allTiers[t].instanceName,
+                            status: allTiers[t].status,
+                            diskCount: allTiers[t].diskCount,
+                            unhealthyCount: allTiers[t].unhealthyCount,
+                            totalBytes: total,
+                            allocatedBytes: allocated,
+                            freeBytes: free,
+                            usedPercent: total > 0 ? Math.round((allocated / total) * 10000) / 100 : 0
+                        });
+                    }
+            
+                    result.storageCenters.push({
+                        name: sc.name,
+                        serial: sc.scSerialNumber,
+                        instanceId: scId,
+                        status: sc.status,
+                        operationMode: sc.operationMode,
+                        activeAlertCount: alerts.length,
+                        criticalAlertCount: criticalAlerts.length,
+                        criticalAlerts: criticalAlerts,
+                        tiers: tiers
+                    });
+                }
+            
+                apiPost('ApiConnection/Logout', {});
+            
+                return JSON.stringify(result);
+            
+            } catch (e) {
+                throw 'Erro coletando dados do DSM: ' + e;
+            }
+          description: 'Item mestre: login + coleta de status, alertas e uso de tiers de todos os Storage Centers gerenciados por este Data Collector. Itens dependentes extraem os valores via JSONPath.'
+          timeout: 15s
+          tags:
+            - tag: component
+              value: system
+      discovery_rules:
+        - uuid: 6ea3b78866ed447cbeb3d91ac9bdc5d8
+          name: 'Critical alert discovery'
+          type: DEPENDENT
+          key: dsm.alert.discovery
+          delay: '0'
+          item_prototypes:
+            - uuid: 91d45cdeb70047649626a14a8e8cb552
+              name: 'SC {#SC.NAME}: Alert {#ALERT.ID} acknowledged'
+              type: DEPENDENT
+              key: 'dsm.alert.acknowledged[{#SC.ID},{#ALERT.ID}]'
+              delay: '0'
+              history: 30d
+              value_type: TEXT
+              trends: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].criticalAlerts[?(@.id==''{#ALERT.ID}'')].acknowledged.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: health
+            - uuid: 7893fa1d0ce14f45b12891163865ce61
+              name: 'SC {#SC.NAME}: Alert {#ALERT.ID} category'
+              type: DEPENDENT
+              key: 'dsm.alert.category[{#SC.ID},{#ALERT.ID}]'
+              delay: '0'
+              history: 30d
+              value_type: TEXT
+              trends: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].criticalAlerts[?(@.id==''{#ALERT.ID}'')].category.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: health
+            - uuid: cc098ecdaf19429eae12fab8268ed892
+              name: 'SC {#SC.NAME}: Alert {#ALERT.ID} create time'
+              type: DEPENDENT
+              key: 'dsm.alert.createtime[{#SC.ID},{#ALERT.ID}]'
+              delay: '0'
+              history: 30d
+              value_type: TEXT
+              trends: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].criticalAlerts[?(@.id==''{#ALERT.ID}'')].createTime.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: health
+            - uuid: 480be4d84a16424b9759003f0575ea1c
+              name: 'SC {#SC.NAME}: Alert {#ALERT.ID} message'
+              type: DEPENDENT
+              key: 'dsm.alert.message[{#SC.ID},{#ALERT.ID}]'
+              delay: '0'
+              history: 30d
+              value_type: TEXT
+              trends: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].criticalAlerts[?(@.id==''{#ALERT.ID}'')].message.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: health
+            - uuid: 3bc364f7028143249b00850c383be144
+              name: 'SC {#SC.NAME}: Alert {#ALERT.ID} source'
+              type: DEPENDENT
+              key: 'dsm.alert.source[{#SC.ID},{#ALERT.ID}]'
+              delay: '0'
+              history: 30d
+              value_type: TEXT
+              trends: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].criticalAlerts[?(@.id==''{#ALERT.ID}'')].source.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: health
+            - uuid: c0ff63526ac841afa29ceea5b7b3b4eb
+              name: 'SC {#SC.NAME}: Alert {#ALERT.ID} status'
+              type: DEPENDENT
+              key: 'dsm.alert.status[{#SC.ID},{#ALERT.ID}]'
+              delay: '0'
+              history: 30d
+              value_type: TEXT
+              trends: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].criticalAlerts[?(@.id==''{#ALERT.ID}'')].status.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: health
+          master_item:
+            key: dsm.data.get
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var data = JSON.parse(value).storageCenters;
+                  var result = [];
+                  for (var i = 0; i < data.length; i++) {
+                      for (var a = 0; a < data[i].criticalAlerts.length; a++) {
+                          result.push({
+                              '{#SC.ID}': data[i].instanceId,
+                              '{#SC.NAME}': data[i].name,
+                              '{#ALERT.ID}': data[i].criticalAlerts[a].id
+                          });
+                      }
+                  }
+                  return JSON.stringify(result);
+        - uuid: b5682baa1a904a93b90ff42de9dad3c5
+          name: 'Storage Center discovery'
+          type: DEPENDENT
+          key: dsm.sc.discovery
+          delay: '0'
+          item_prototypes:
+            - uuid: e3f8ac37bbd64ca6b01f4bc13254046b
+              name: 'SC {#SC.NAME}: Active critical alerts (Down/Degraded)'
+              type: DEPENDENT
+              key: 'dsm.sc.alerts.critical.count[{#SC.ID}]'
+              delay: '0'
+              history: 7d
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].criticalAlertCount.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: health
+              trigger_prototypes:
+                - uuid: 5c7dfbd57a894fa0be6fe222550a9818
+                  expression: 'last(/Dell Compellent SC Series by HTTP/dsm.sc.alerts.critical.count[{#SC.ID}])>0'
+                  name: 'SC {#SC.NAME}: active critical alerts (Down/Degraded)'
+                  priority: HIGH
+            - uuid: 194ee28c849a4c7a8368c1030dc28457
+              name: 'SC {#SC.NAME}: Critical alerts detail'
+              type: DEPENDENT
+              key: 'dsm.sc.alerts.critical.list[{#SC.ID}]'
+              delay: '0'
+              history: 7d
+              value_type: TEXT
+              trends: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].criticalAlerts.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: health
+            - uuid: 804d2cff4f914f4aa42cda1a034814dd
+              name: 'SC {#SC.NAME}: Active alerts total'
+              type: DEPENDENT
+              key: 'dsm.sc.alerts.total.count[{#SC.ID}]'
+              delay: '0'
+              history: 7d
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].activeAlertCount.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: health
+            - uuid: 63858518bdec4ea49629bb128c530263
+              name: 'SC {#SC.NAME}: Operation mode'
+              type: DEPENDENT
+              key: 'dsm.sc.opmode[{#SC.ID}]'
+              delay: '0'
+              history: 7d
+              value_type: TEXT
+              trends: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].operationMode.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: system
+            - uuid: 73074f506ae041af936406cab3e6a3cb
+              name: 'SC {#SC.NAME}: Status'
+              type: DEPENDENT
+              key: 'dsm.sc.status[{#SC.ID}]'
+              delay: '0'
+              history: 7d
+              value_type: TEXT
+              trends: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].status.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: system
+              trigger_prototypes:
+                - uuid: 3945832f807a43c38e9fcf874882e312
+                  expression: 'last(/Dell Compellent SC Series by HTTP/dsm.sc.status[{#SC.ID}])<>"Up"'
+                  name: 'SC {#SC.NAME}: status differs from Up'
+                  priority: HIGH
+          master_item:
+            key: dsm.data.get
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var data = JSON.parse(value).storageCenters;
+                  var result = [];
+                  for (var i = 0; i < data.length; i++) {
+                      result.push({
+                          '{#SC.NAME}': data[i].name,
+                          '{#SC.SERIAL}': data[i].serial,
+                          '{#SC.ID}': data[i].instanceId
+                      });
+                  }
+                  return JSON.stringify(result);
+        - uuid: 883c7cce96034368b79a880e96a9472d
+          name: 'Disk tier discovery'
+          type: DEPENDENT
+          key: dsm.tier.discovery
+          delay: '0'
+          item_prototypes:
+            - uuid: c15d25ccf6d045e590b7c1129bc49e2b
+              name: 'SC {#SC.NAME}: Tier {#TIER.NAME} allocated space'
+              type: DEPENDENT
+              key: 'dsm.tier.allocated[{#SC.ID},{#TIER.NAME}]'
+              delay: '0'
+              history: 7d
+              units: B
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].tiers[?(@.name==''{#TIER.NAME}'')].allocatedBytes.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: disk
+            - uuid: 58a75575901645459b5aae519a1cf852
+              name: 'SC {#SC.NAME}: Tier {#TIER.NAME} free space'
+              type: DEPENDENT
+              key: 'dsm.tier.free[{#SC.ID},{#TIER.NAME}]'
+              delay: '0'
+              history: 7d
+              units: B
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].tiers[?(@.name==''{#TIER.NAME}'')].freeBytes.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: disk
+            - uuid: 55fb6b0147b44715874edf0dfb449c5b
+              name: 'SC {#SC.NAME}: Tier {#TIER.NAME} status'
+              type: DEPENDENT
+              key: 'dsm.tier.status[{#SC.ID},{#TIER.NAME}]'
+              delay: '0'
+              history: 7d
+              value_type: TEXT
+              trends: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].tiers[?(@.name==''{#TIER.NAME}'')].status.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: disk
+              trigger_prototypes:
+                - uuid: 1115c6695b18493a915b6f667ef4aa7b
+                  expression: 'last(/Dell Compellent SC Series by HTTP/dsm.tier.status[{#SC.ID},{#TIER.NAME}])<>"Up"'
+                  name: 'SC {#SC.NAME}: tier {#TIER.NAME} status differs from Up'
+                  priority: HIGH
+            - uuid: d0ea220d1ade441bb96f4e942b9050b9
+              name: 'SC {#SC.NAME}: Tier {#TIER.NAME} total space'
+              type: DEPENDENT
+              key: 'dsm.tier.total[{#SC.ID},{#TIER.NAME}]'
+              delay: '0'
+              history: 7d
+              units: B
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].tiers[?(@.name==''{#TIER.NAME}'')].totalBytes.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: disk
+            - uuid: 83f53c2726ab4bf4a8241a248a9c9a32
+              name: 'SC {#SC.NAME}: Tier {#TIER.NAME} unhealthy disks'
+              type: DEPENDENT
+              key: 'dsm.tier.unhealthy[{#SC.ID},{#TIER.NAME}]'
+              delay: '0'
+              history: 7d
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].tiers[?(@.name==''{#TIER.NAME}'')].unhealthyCount.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: disk
+              trigger_prototypes:
+                - uuid: e554c39a8b694e63ac7bfe16528135c0
+                  expression: 'last(/Dell Compellent SC Series by HTTP/dsm.tier.unhealthy[{#SC.ID},{#TIER.NAME}])>0'
+                  name: 'SC {#SC.NAME}: tier {#TIER.NAME} has unhealthy disks'
+                  priority: HIGH
+            - uuid: d9634d9249b847b39bbeeaf383d14dcd
+              name: 'SC {#SC.NAME}: Tier {#TIER.NAME} used space'
+              type: DEPENDENT
+              key: 'dsm.tier.usedpct[{#SC.ID},{#TIER.NAME}]'
+              delay: '0'
+              history: 7d
+              value_type: FLOAT
+              units: '%'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.storageCenters[?(@.instanceId==''{#SC.ID}'')].tiers[?(@.name==''{#TIER.NAME}'')].usedPercent.first()'
+              master_item:
+                key: dsm.data.get
+              tags:
+                - tag: component
+                  value: disk
+              trigger_prototypes:
+                - uuid: 0659d019f8194a7196f9a8e06e1eafb3
+                  expression: 'last(/Dell Compellent SC Series by HTTP/dsm.tier.usedpct[{#SC.ID},{#TIER.NAME}])>{$DSM.TIER.USED.CRIT}'
+                  name: 'SC {#SC.NAME}: tier {#TIER.NAME} used space is critical (over {$DSM.TIER.USED.CRIT}%)'
+                  priority: HIGH
+                - uuid: 7250d78b5634403cb29d3a8f90e33091
+                  expression: 'last(/Dell Compellent SC Series by HTTP/dsm.tier.usedpct[{#SC.ID},{#TIER.NAME}])>{$DSM.TIER.USED.WARN}'
+                  name: 'SC {#SC.NAME}: tier {#TIER.NAME} used space is high (over {$DSM.TIER.USED.WARN}%)'
+                  priority: WARNING
+                  dependencies:
+                    - name: 'SC {#SC.NAME}: tier {#TIER.NAME} used space is critical (over {$DSM.TIER.USED.CRIT}%)'
+                      expression: 'last(/Dell Compellent SC Series by HTTP/dsm.tier.usedpct[{#SC.ID},{#TIER.NAME}])>{$DSM.TIER.USED.CRIT}'
+          master_item:
+            key: dsm.data.get
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var data = JSON.parse(value).storageCenters;
+                  var result = [];
+                  for (var i = 0; i < data.length; i++) {
+                      for (var t = 0; t < data[i].tiers.length; t++) {
+                          result.push({
+                              '{#SC.ID}': data[i].instanceId,
+                              '{#SC.NAME}': data[i].name,
+                              '{#TIER.NAME}': data[i].tiers[t].name
+                          });
+                      }
+                  }
+                  return JSON.stringify(result);
+      macros:
+        - macro: '{$DSM.API.HOST}'
+          value: 127.0.0.1
+          description: 'IP ou hostname do Data Collector do DSM (Unisphere Central), NAO do array.'
+        - macro: '{$DSM.API.PASSWORD}'
+          type: SECRET_TEXT
+          description: 'Senha do usuario do DSM.'
+        - macro: '{$DSM.API.PORT}'
+          value: '3033'
+          description: 'Porta da API REST do Data Collector.'
+        - macro: '{$DSM.API.SCHEME}'
+          value: https
+          description: 'Esquema de conexao com o Data Collector do DSM (https recomendado).'
+        - macro: '{$DSM.API.USERNAME}'
+          value: zabbix
+          description: 'Usuario local do DSM com permissao de leitura.'
+        - macro: '{$DSM.API.VERSION}'
+          value: '5.2'
+          description: 'Valor do header x-dell-api-version. Valide com curl antes de mudar.'
+        - macro: '{$DSM.TIER.USED.CRIT}'
+          value: '95'
+          description: 'Percentual de uso do tier de disco para disparar alerta de severidade High.'
+        - macro: '{$DSM.TIER.USED.WARN}'
+          value: '85'
+          description: 'Percentual de uso do tier de disco para disparar alerta de severidade Warning.'

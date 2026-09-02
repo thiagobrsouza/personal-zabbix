@@ -1,0 +1,4449 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+    - uuid: 52d20d6e26ed479594f7755c16b7788e
+      name: Templates/SAN
+  templates:
+    - uuid: 57a2be03d5b54fe6ba5f780861192374
+      template: 'Dell PowerVault ME Series by HTTP'
+      name: 'Dell PowerVault ME Series by HTTP'
+      description: |
+        Template to monitor Dell PowerVault ME Series (ME4/ME5) via HTTP API.
+        Adapted from the official Zabbix template "HPE MSA 2060 Storage by HTTP"
+        (same underlying API, Dell-rebranded hardware). Works without any
+        external scripts, using the Script item type.
+        
+        Dell ME arrays have two controllers, each with its own IP, but both
+        report the same array/pool. This template queries a SINGLE controller
+        per collection cycle (the primary one; if it does not respond, it
+        automatically falls back to the secondary), avoiding duplicated
+        alerts/pools/volumes that would occur if each controller were
+        monitored as a separate host.
+        
+        Setup:
+        1. Create a user with a monitor role on the storage, for example
+           "zabbix".
+        2. Link the template to a SINGLE host (do not create one host per
+           controller).
+        3. Configure the host macros:
+           - {$DELL.ME.API.HOST}: hostname/IP of controller A (primary)
+           - {$DELL.ME.API.HOST.B}: hostname/IP of controller B (secondary).
+             If only one controller is reachable, repeat the same value used
+             in {$DELL.ME.API.HOST}.
+           - {$DELL.ME.API.USERNAME} and {$DELL.ME.API.PASSWORD}: monitoring
+             user credentials.
+        4. Change {$DELL.ME.API.SCHEME} and {$DELL.ME.API.PORT} if needed.
+        5. Do not rely on the host's own interface (Agent/SNMP) for the API
+           connection: Script items ignore host interfaces entirely; only the
+           macros above are used.
+        6. Run "Execute now" on the "Get data" item to validate the
+           collection.
+        
+        The raw JSON collected by "Get data" includes an "activeController"
+        field indicating which controller answered on the last cycle, useful
+        to detect when a failover between A and B has occurred.
+      groups:
+        - name: Templates/SAN
+      items:
+        - uuid: f4d2a6c9e1b74b3f8c05a7d3e9f6b1c8
+          name: 'Active controller'
+          type: DEPENDENT
+          key: me.active.controller
+          delay: '0'
+          history: 7d
+          value_type: TEXT
+          trends: '0'
+          description: 'Indicates which controller (base URL) answered on the last collection cycle. Useful to detect a failover between controller A and B.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.activeController
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: system
+        - uuid: 140d3f734ad042de83e2234977a98d4b
+          name: 'Get disk group statistics'
+          type: DEPENDENT
+          key: me.disks.get.groups.statistics
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'Disk groups statistics data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''disk-group-statistics'']'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: f290cb6dfa5d4b3c937897a1adfa50d1
+          name: 'Get controllers'
+          type: DEPENDENT
+          key: me.get.controllers
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'Controllers data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''controllers'']'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: 8a85bda9a0014ab29b0b238522af219c
+          name: 'Get controller statistics'
+          type: DEPENDENT
+          key: me.get.controller_statistics
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'Controllers statistics data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''controller-statistics'']'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: da39c771ed5b46a39e0494135097140e
+          name: 'Get data'
+          type: SCRIPT
+          key: me.get.data
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          params: |
+            var params = JSON.parse(value),
+            	requiredFields = ['username', 'password', 'base_url_a', 'base_url_b'],
+            	methods = [
+            		'system',
+            		'controllers',
+            		'controller-statistics',
+            		'frus',
+            		'disk-groups',
+            		'disk-group-statistics',
+            		'disks',
+            		'enclosures',
+            		'fans',
+            		'pools',
+            		'ports',
+            		'power-supplies',
+            		'volumes',
+            		'volume-statistics'
+            	],
+            	result = {},
+            	data = {};
+            
+            requiredFields.forEach(function (field) {
+            	if (typeof params !== 'object' || typeof params[field] === 'undefined' || params[field] === '') {
+            		throw 'Required param is not set: "' + field + '".';
+            	}
+            });
+            
+            function normalizeUrl(url) {
+            	if (!url.endsWith('/')) { url += '/'; }
+            	return url;
+            }
+            
+            var candidateUrls = [normalizeUrl(params.base_url_a), normalizeUrl(params.base_url_b)];
+            
+            var request = new HttpRequest();
+            request.addHeader('datatype: json');
+            
+            var auth_string = sha256(params.username + '_' + params.password);
+            var session_key = null;
+            var base_url = null;
+            var loginErrors = [];
+            
+            for (var u = 0; u < candidateUrls.length; u++) {
+            	var candidate = candidateUrls[u];
+            	try {
+            		var response = request.get(candidate + 'api/login/' + auth_string);
+            		if (request.getStatus() < 200 || request.getStatus() >= 300) {
+            			loginErrors.push('Controller (' + candidate + '): HTTP ' + request.getStatus() + ' - ' + response);
+            			continue;
+            		}
+            		var auth_data;
+            		try {
+            			auth_data = JSON.parse(response);
+            		}
+            		catch (parseErr) {
+            			loginErrors.push('Controller (' + candidate + '): failed to parse authentication response.');
+            			continue;
+            		}
+            		session_key = auth_data['status'][0]['response'];
+            		base_url = candidate;
+            		break;
+            	}
+            	catch (connErr) {
+            		loginErrors.push('Controller (' + candidate + '): connection error - ' + connErr);
+            		continue;
+            	}
+            }
+            
+            if (session_key === null) {
+            	throw 'Authentication has failed on all configured controllers: ' + JSON.stringify(loginErrors);
+            }
+            
+            request.addHeader('sessionKey: ' + session_key);
+            
+            data.errors = [];
+            data.activeController = base_url;
+            
+            methods.forEach(function (method) {
+            	response = request.get(base_url + 'api/show/' + method);
+            	method_error = '';
+            
+            	if (request.getStatus() < 200 || request.getStatus() >= 300) {
+            		method_error = 'Method: ' + method + '. Request has failed with status code ' + request.getStatus() + ': ' + response;
+            		data.errors.push(method_error);
+            		return;
+            	}
+            
+            	if (response !== null) {
+            		try {
+            			result = JSON.parse(response);
+            			switch (method) {
+            				case 'controller-statistics':
+            					var stats_array = result['controller-statistics'] || [];
+            					for (var i = 0; i < stats_array.length; i++) {
+            						result['controller-statistics'][i]['durable-id'] = result['controller-statistics'][i]['durable-id'].toLowerCase();
+            					}
+            					data[method] = result[method];
+            					break;
+            				case 'frus':
+            					data[method] = result['enclosure-fru'];
+            					break;
+            				case 'disks':
+            					data[method] = result['drives'];
+            					break;
+            				case 'fans':
+            					data[method] = result['fan'];
+            					break;
+            				case 'ports':
+            					data[method] = result['port'];
+            					break;
+            				default:
+            					data[method] = result[method];
+            			}
+            		}
+            		catch (error) {
+            			method_error = 'Method: ' + method + '. Failed to parse response received from device API.';
+            		}
+            	}
+            	else {
+            		method_error = 'Method: ' + method + '. No data received by request.';
+            	}
+            
+            	if (method_error.length > 0) {
+            		data.errors.push(method_error);
+            	}
+            });
+            
+            if (data.errors.length == 0) {
+            	data.errors = '';
+            }
+            
+            return JSON.stringify(data);
+          description: 'The JSON with result of API requests. Tries controller A first, falls back to controller B on connection failure. Includes "activeController" indicating which controller answered.'
+          timeout: '{$DELL.ME.DATA.TIMEOUT}'
+          parameters:
+            - name: base_url_a
+              value: '{$DELL.ME.API.SCHEME}://{$DELL.ME.API.HOST}:{$DELL.ME.API.PORT}/'
+            - name: base_url_b
+              value: '{$DELL.ME.API.SCHEME}://{$DELL.ME.API.HOST.B}:{$DELL.ME.API.PORT}/'
+            - name: password
+              value: '{$DELL.ME.API.PASSWORD}'
+            - name: username
+              value: '{$DELL.ME.API.USERNAME}'
+          tags:
+            - tag: component
+              value: raw
+        - uuid: 242f9e11b89145ea934173868998f409
+          name: 'Get disks'
+          type: DEPENDENT
+          key: me.get.disks
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'Disks data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''disks'']'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: 1873c0fd121d41f5846fdf76efd17791
+          name: 'Get disk groups'
+          type: DEPENDENT
+          key: me.get.disks.groups
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'Disk groups data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''disk-groups'']'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: f05cbd0c46cd4871abe11a3d0b2b2bc9
+          name: 'Get enclosures'
+          type: DEPENDENT
+          key: me.get.enclosures
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'Enclosures data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''enclosures'']'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: 9e1014adefce4ac1bef885921723ad0c
+          name: 'Get method errors'
+          type: DEPENDENT
+          key: me.get.errors
+          delay: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'A list of method errors from API requests.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''errors'']'
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1d
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: errors
+          triggers:
+            - uuid: 9c83c56a36b245bf849efbb257722ecf
+              expression: 'length(last(/Dell PowerVault ME Series by HTTP/me.get.errors))>0'
+              name: 'Dell PowerVault ME Series: There are errors in method requests to API'
+              priority: AVERAGE
+              description: 'There are errors in method requests to API.'
+              dependencies:
+                - name: 'Dell PowerVault ME Series: Service is down or unavailable'
+                  expression: 'max(/Dell PowerVault ME Series by HTTP/net.tcp.service["{$DELL.ME.API.SCHEME}","{$DELL.ME.API.HOST}","{$DELL.ME.API.PORT}"],5m)=0'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: d9ae334cb38e48b29dc781e0239bb37d
+          name: 'Get fans'
+          type: DEPENDENT
+          key: me.get.fans
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'Fans data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''fans'']'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: 4f038d7264094674b2c68bff4b5c5e30
+          name: 'Get FRU'
+          type: DEPENDENT
+          key: me.get.fru
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'FRU data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''frus'']'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: 331ccbca1bd14c63a96360b61b147c48
+          name: 'Get pools'
+          type: DEPENDENT
+          key: me.get.pools
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'Pools data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''pools'']'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: 45592bb03663429185e71a029511f3c0
+          name: 'Get ports'
+          type: DEPENDENT
+          key: me.get.ports
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'Ports data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''ports'']'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: eb02cff0ef714753bc492a3d1985a84a
+          name: 'Get power supplies'
+          type: DEPENDENT
+          key: me.get.power_supplies
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'Power supplies data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''power-supplies'']'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: 3334c42520e54b39895f81448a43412f
+          name: 'Get system'
+          type: DEPENDENT
+          key: me.get.system
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'The system data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.system[0]'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: f4f11981138b4bb5af131fa2eba0ef57
+          name: 'Get volumes'
+          type: DEPENDENT
+          key: me.get.volumes
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'Volumes data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''volumes'']'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: 6f3f39d1691c4d8cb701c7465a088620
+          name: 'Get volume statistics'
+          type: DEPENDENT
+          key: me.get.volumes.statistics
+          delay: '0'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'Volumes statistics data.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''volume-statistics'']'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: me.get.data
+          tags:
+            - tag: component
+              value: raw
+        - uuid: ec8cb093e9cc4ce6a4f6d21603230a63
+          name: 'System contact'
+          type: DEPENDENT
+          key: me.system.contact
+          delay: '0'
+          value_type: CHAR
+          trends: '0'
+          description: 'The name of the person who administers the system.'
+          inventory_link: CONTACT
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''system-contact'']'
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1d
+          master_item:
+            key: me.get.system
+          tags:
+            - tag: component
+              value: system
+        - uuid: a427c28fbc2c44b49fcfd734001bc00b
+          name: 'System health'
+          type: DEPENDENT
+          key: me.system.health
+          delay: '0'
+          description: 'System health status.'
+          valuemap:
+            name: Health
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''health-numeric'']'
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '4'
+          master_item:
+            key: me.get.system
+          tags:
+            - tag: component
+              value: health
+            - tag: component
+              value: system
+          triggers:
+            - uuid: 3b2cb0e09c2849d5aab2fed9120775af
+              expression: 'last(/Dell PowerVault ME Series by HTTP/me.system.health)=1'
+              name: 'Dell PowerVault ME Series: System health is in degraded state'
+              priority: WARNING
+              description: 'System health is in degraded state.'
+              tags:
+                - tag: scope
+                  value: performance
+            - uuid: 74a20aeb38be45b48d7004639925c303
+              expression: 'last(/Dell PowerVault ME Series by HTTP/me.system.health)=2'
+              name: 'Dell PowerVault ME Series: System health is in fault state'
+              priority: AVERAGE
+              description: 'System health is in fault state.'
+              tags:
+                - tag: scope
+                  value: availability
+            - uuid: 3c52c256652142c3a9c8809cfc8d1f8c
+              expression: 'last(/Dell PowerVault ME Series by HTTP/me.system.health)=3'
+              name: 'Dell PowerVault ME Series: System health is in unknown state'
+              priority: INFO
+              description: 'System health is in unknown state.'
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: f0a4925fe7584000803dd2cd5f84f533
+          name: 'System information'
+          type: DEPENDENT
+          key: me.system.info
+          delay: '0'
+          value_type: CHAR
+          trends: '0'
+          description: 'A brief description of what the system is used for or how it is configured.'
+          inventory_link: NOTES
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''system-information'']'
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1d
+          master_item:
+            key: me.get.system
+          tags:
+            - tag: component
+              value: system
+        - uuid: b691ef1a15634436b265b0624ede99fa
+          name: 'System location'
+          type: DEPENDENT
+          key: me.system.location
+          delay: '0'
+          value_type: CHAR
+          trends: '0'
+          description: 'The location of the system.'
+          inventory_link: LOCATION
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''system-location'']'
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1d
+          master_item:
+            key: me.get.system
+          tags:
+            - tag: component
+              value: system
+        - uuid: 334d4cb297a74684810afe1ddffbdbc3
+          name: 'System name'
+          type: DEPENDENT
+          key: me.system.name
+          delay: '0'
+          value_type: CHAR
+          trends: '0'
+          description: 'The name of the storage system.'
+          inventory_link: NAME
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''system-name'']'
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1d
+          master_item:
+            key: me.get.system
+          tags:
+            - tag: component
+              value: system
+        - uuid: 68ba70395d814f2f8a0b6c1cc7edb3a4
+          name: 'Product ID'
+          type: DEPENDENT
+          key: me.system.product_id
+          delay: '0'
+          value_type: CHAR
+          trends: '0'
+          description: 'The product model identifier.'
+          inventory_link: MODEL
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''product-id'']'
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1d
+          master_item:
+            key: me.get.system
+          tags:
+            - tag: component
+              value: system
+        - uuid: e9d5d98215774fa083ce758843812b6d
+          name: 'Vendor name'
+          type: DEPENDENT
+          key: me.system.vendor_name
+          delay: '0'
+          value_type: CHAR
+          trends: '0'
+          description: 'The vendor name.'
+          inventory_link: VENDOR
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.[''vendor-name'']'
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1d
+          master_item:
+            key: me.get.system
+          tags:
+            - tag: component
+              value: system
+        - uuid: 0f8a6dffc1b84effa2b29d98c7853dc7
+          name: 'Service ping'
+          type: SIMPLE
+          key: 'net.tcp.service["{$DELL.ME.API.SCHEME}","{$DELL.ME.API.HOST}","{$DELL.ME.API.PORT}"]'
+          description: 'Check if HTTP/HTTPS service accepts TCP connections.'
+          preprocessing:
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+          tags:
+            - tag: component
+              value: health
+            - tag: component
+              value: network
+          triggers:
+            - uuid: a96ab893990f4922a05d62399f5a8c3b
+              expression: 'max(/Dell PowerVault ME Series by HTTP/net.tcp.service["{$DELL.ME.API.SCHEME}","{$DELL.ME.API.HOST}","{$DELL.ME.API.PORT}"],5m)=0'
+              name: 'Dell PowerVault ME Series: Service is down or unavailable'
+              priority: HIGH
+              description: 'HTTP/HTTPS service is down or unable to establish TCP connection.'
+              tags:
+                - tag: scope
+                  value: availability
+      discovery_rules:
+        - uuid: 45143dcc4b0647d4b7e7e725da2bb9d4
+          name: 'Controllers discovery'
+          type: DEPENDENT
+          key: me.controllers.discovery
+          delay: '0'
+          description: 'Discover controllers.'
+          item_prototypes:
+            - uuid: 3560822e65ab4031adadbff72f63c595
+              name: 'Controller [{#CONTROLLER.ID}]: Cache: Read hits, rate'
+              type: DEPENDENT
+              key: 'me.controllers.cache.read.hits["{#CONTROLLER.ID}",rate]'
+              delay: '0'
+              description: 'For the controller that owns the volume, the number of times the block to be read is found in cache per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''read-cache-hits'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 591a5fd585c541159a89397327bdabc7
+              name: 'Controller [{#CONTROLLER.ID}]: Cache: Read misses, rate'
+              type: DEPENDENT
+              key: 'me.controllers.cache.read.misses["{#CONTROLLER.ID}",rate]'
+              delay: '0'
+              description: 'For the controller that owns the volume, the number of times the block to be read is not found in cache per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''read-cache-misses'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 905930987bfa4b3ca18d281065387ac3
+              name: 'Controller [{#CONTROLLER.ID}]: Cache: Write hits, rate'
+              type: DEPENDENT
+              key: 'me.controllers.cache.write.hits["{#CONTROLLER.ID}",rate]'
+              delay: '0'
+              description: 'For the controller that owns the volume, the number of times the block written to is found in cache per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''write-cache-hits'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 1ec46d0b28444f1ebbf0ea44bdd6985a
+              name: 'Controller [{#CONTROLLER.ID}]: Cache: Write misses, rate'
+              type: DEPENDENT
+              key: 'me.controllers.cache.write.misses["{#CONTROLLER.ID}",rate]'
+              delay: '0'
+              description: 'For the controller that owns the volume, the number of times the block written to is not found in cache per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''write-cache-misses'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 5d70e6ef24494ee58bcd99ddf20c680b
+              name: 'Controller [{#CONTROLLER.ID}]: Cache: Write utilization'
+              type: DEPENDENT
+              key: 'me.controllers.cache.write["{#CONTROLLER.ID}",util]'
+              delay: '0'
+              units: '%'
+              description: 'Percentage of write cache in use, from 0 to 100.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''write-cache-used'']'
+              master_item:
+                key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 8897963401154d5fb5a8d1c2e54658b8
+              name: 'Controller [{#CONTROLLER.ID}]: Cache memory size'
+              type: DEPENDENT
+              key: 'me.controllers.cache["{#CONTROLLER.ID}",total]'
+              delay: '0'
+              units: B
+              description: 'Controller cache memory size.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''cache-memory-size'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+                - type: MULTIPLIER
+                  parameters:
+                    - '1048576'
+              master_item:
+                key: 'me.get.controllers["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 8a6562140c7843de9a6bdab31063d006
+              name: 'Controller [{#CONTROLLER.ID}]: CPU utilization'
+              type: DEPENDENT
+              key: 'me.controllers.cpu["{#CONTROLLER.ID}",util]'
+              delay: '0'
+              units: '%'
+              description: 'Percentage of time the CPU is busy, from 0 to 100.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''cpu-load'']'
+              master_item:
+                key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+              trigger_prototypes:
+                - uuid: 5143c728c4504196b203b66fec652a01
+                  expression: 'min(/Dell PowerVault ME Series by HTTP/me.controllers.cpu["{#CONTROLLER.ID}",util],5m)>{$DELL.ME.CONTROLLER.CPU.UTIL.CRIT}'
+                  name: 'Dell PowerVault ME Series: Controller [{#CONTROLLER.ID}]: High CPU utilization'
+                  event_name: 'Dell PowerVault ME Series: Controller [{#CONTROLLER.ID}]: High CPU utilization (over {$DELL.ME.CONTROLLER.CPU.UTIL.CRIT}% for 5m)'
+                  priority: WARNING
+                  description: 'Controller CPU utilization is too high. The system might be slow to respond.'
+                  tags:
+                    - tag: scope
+                      value: performance
+            - uuid: be67e03775af41cc95f5286d08c8f84b
+              name: 'Controller [{#CONTROLLER.ID}]: Data transfer rate: Reads'
+              type: DEPENDENT
+              key: 'me.controllers.data_transfer.reads["{#CONTROLLER.ID}",rate]'
+              delay: '0'
+              value_type: FLOAT
+              units: Bps
+              description: 'The data read rate, in bytes per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''data-read-numeric'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: d6fa47bbb98c4eff9e99f9c2f183c46d
+              name: 'Controller [{#CONTROLLER.ID}]: Data transfer rate: Total'
+              type: DEPENDENT
+              key: 'me.controllers.data_transfer.total["{#CONTROLLER.ID}",rate]'
+              delay: '0'
+              units: Bps
+              description: 'The data transfer rate, in bytes per second, calculated over the interval since these statistics were last requested or reset. This value will be zero if it has not been requested or reset since a controller restart.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''bytes-per-second-numeric'']'
+              master_item:
+                key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 6845409704124393b6fb7e9d1fe74a8b
+              name: 'Controller [{#CONTROLLER.ID}]: Data transfer rate: Writes'
+              type: DEPENDENT
+              key: 'me.controllers.data_transfer.writes["{#CONTROLLER.ID}",rate]'
+              delay: '0'
+              value_type: FLOAT
+              units: Bps
+              description: 'The data write rate, in bytes per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''data-written-numeric'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 2737f4e11e5748c19c460a7c0000e99f
+              name: 'Controller [{#CONTROLLER.ID}]: IOPS, read rate'
+              type: DEPENDENT
+              key: 'me.controllers.iops.read["{#CONTROLLER.ID}",rate]'
+              delay: '0'
+              value_type: FLOAT
+              units: '!r/s'
+              description: 'Number of read operations per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''number-of-reads'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 5c954e7c1b2945598783e4b0892dbfd1
+              name: 'Controller [{#CONTROLLER.ID}]: IOPS, total rate'
+              type: DEPENDENT
+              key: 'me.controllers.iops.total["{#CONTROLLER.ID}",rate]'
+              delay: '0'
+              units: '!iops'
+              description: 'Input/output operations per second, calculated over the interval since these statistics were last requested or reset. This value will be zero if it has not been requested or reset since a controller restart.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''iops'']'
+              master_item:
+                key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 736f38e334ac467ab74d41678d300834
+              name: 'Controller [{#CONTROLLER.ID}]: IOPS, write rate'
+              type: DEPENDENT
+              key: 'me.controllers.iops.write["{#CONTROLLER.ID}",rate]'
+              delay: '0'
+              value_type: FLOAT
+              units: '!w/s'
+              description: 'Number of write operations per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''number-of-writes'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 4b9c8a25e8f7469396e8e2f118ea3054
+              name: 'Controller [{#CONTROLLER.ID}]: Disks'
+              type: DEPENDENT
+              key: 'me.controllers["{#CONTROLLER.ID}",disks]'
+              delay: '0'
+              description: 'Number of disks in the storage system.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''disks'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.controllers["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: b7647438cf114a24aab0ed515a1b95e1
+              name: 'Controller [{#CONTROLLER.ID}]: Disk groups'
+              type: DEPENDENT
+              key: 'me.controllers["{#CONTROLLER.ID}",disk_groups]'
+              delay: '0'
+              description: 'Number of disk groups in the storage system.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''virtual-disks'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.controllers["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 3a5239adc8ea4b2d9a6cfcb772d8e758
+              name: 'Controller [{#CONTROLLER.ID}]: Firmware version'
+              type: DEPENDENT
+              key: 'me.controllers["{#CONTROLLER.ID}",firmware]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'Storage controller firmware version.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''sc-fw'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.controllers["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: faea439423dc4b3c933a7816a5eb9dec
+              name: 'Controller [{#CONTROLLER.ID}]: Health'
+              type: DEPENDENT
+              key: 'me.controllers["{#CONTROLLER.ID}",health]'
+              delay: '0'
+              description: 'Controller health status.'
+              valuemap:
+                name: Health
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''health-numeric'']'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '4'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.controllers["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: component
+                  value: health
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+              trigger_prototypes:
+                - uuid: a9639a4a13794a4380873226335e4d2d
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.controllers["{#CONTROLLER.ID}",health])=1'
+                  name: 'Dell PowerVault ME Series: Controller [{#CONTROLLER.ID}]: Controller health is in degraded state'
+                  priority: WARNING
+                  description: 'Controller health is in degraded state.'
+                  dependencies:
+                    - name: 'Dell PowerVault ME Series: Controller [{#CONTROLLER.ID}]: Controller is down'
+                      expression: 'last(/Dell PowerVault ME Series by HTTP/me.controllers["{#CONTROLLER.ID}",status])=1'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: d79e8cbdcafa4b9eae57686645cbfe71
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.controllers["{#CONTROLLER.ID}",health])=2'
+                  name: 'Dell PowerVault ME Series: Controller [{#CONTROLLER.ID}]: Controller health is in fault state'
+                  priority: AVERAGE
+                  description: 'Controller health is in fault state.'
+                  dependencies:
+                    - name: 'Dell PowerVault ME Series: Controller [{#CONTROLLER.ID}]: Controller is down'
+                      expression: 'last(/Dell PowerVault ME Series by HTTP/me.controllers["{#CONTROLLER.ID}",status])=1'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: 3020a8c48d5e4ee7b50a8e3e4326750a
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.controllers["{#CONTROLLER.ID}",health])=3'
+                  name: 'Dell PowerVault ME Series: Controller [{#CONTROLLER.ID}]: Controller health is in unknown state'
+                  priority: INFO
+                  description: 'Controller health is in unknown state.'
+                  dependencies:
+                    - name: 'Dell PowerVault ME Series: Controller [{#CONTROLLER.ID}]: Controller is down'
+                      expression: 'last(/Dell PowerVault ME Series by HTTP/me.controllers["{#CONTROLLER.ID}",status])=1'
+                  tags:
+                    - tag: scope
+                      value: notice
+            - uuid: 0e9ad69882754eaea63f81258a583c10
+              name: 'Controller [{#CONTROLLER.ID}]: IP address'
+              type: DEPENDENT
+              key: 'me.controllers["{#CONTROLLER.ID}",ip_address]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'Controller network port IP address.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''ip-address'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.controllers["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: b7f2e42de5124111aacf90ba5282ca83
+              name: 'Controller [{#CONTROLLER.ID}]: Part number'
+              type: DEPENDENT
+              key: 'me.controllers["{#CONTROLLER.ID}",part_number]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'Part number of the controller.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''part-number'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.controllers["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 2744bfdac8984cdf8646ebca127cd2da
+              name: 'Controller [{#CONTROLLER.ID}]: Pools'
+              type: DEPENDENT
+              key: 'me.controllers["{#CONTROLLER.ID}",pools]'
+              delay: '0'
+              description: 'Number of pools in the storage system.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''number-of-storage-pools'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.controllers["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: bc9e5219a1dc4392842da5787f528afc
+              name: 'Controller [{#CONTROLLER.ID}]: Serial number'
+              type: DEPENDENT
+              key: 'me.controllers["{#CONTROLLER.ID}",serial_number]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'Storage controller serial number.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''serial-number'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.controllers["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: b9dc4eee56774df0a05ab13f9ce42abd
+              name: 'Controller [{#CONTROLLER.ID}]: Status'
+              type: DEPENDENT
+              key: 'me.controllers["{#CONTROLLER.ID}",status]'
+              delay: '0'
+              description: 'Storage controller status.'
+              valuemap:
+                name: 'Controller status'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''status-numeric'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.controllers["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: component
+                  value: health
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+              trigger_prototypes:
+                - uuid: 22966458bda94fe89bbb2b120a9730d1
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.controllers["{#CONTROLLER.ID}",status])=1'
+                  name: 'Dell PowerVault ME Series: Controller [{#CONTROLLER.ID}]: Controller is down'
+                  priority: HIGH
+                  description: 'The controller is down.'
+                  tags:
+                    - tag: scope
+                      value: availability
+            - uuid: ac773aa63294415ebbcbdc507e794f73
+              name: 'Controller [{#CONTROLLER.ID}]: Uptime'
+              type: DEPENDENT
+              key: 'me.controllers["{#CONTROLLER.ID}",uptime]'
+              delay: '0'
+              units: uptime
+              description: 'Number of seconds since the controller was restarted.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''power-on-time'']'
+              master_item:
+                key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              tags:
+                - tag: component
+                  value: controller
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+              trigger_prototypes:
+                - uuid: 06cd2aa0ecce4d7bb0ff24f04821da32
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.controllers["{#CONTROLLER.ID}",uptime])<10m'
+                  name: 'Dell PowerVault ME Series: Controller [{#CONTROLLER.ID}]: Controller has been restarted'
+                  event_name: 'Dell PowerVault ME Series: Controller [{#CONTROLLER.ID}]: Controller has been restarted (uptime < 10m)'
+                  priority: WARNING
+                  description: 'The controller uptime is less than 10 minutes.'
+                  tags:
+                    - tag: scope
+                      value: availability
+            - uuid: 9e8cb7d080f6435ca4f29472f7ac823c
+              name: 'Controller [{#CONTROLLER.ID}]: Get data'
+              type: DEPENDENT
+              key: 'me.get.controllers["{#CONTROLLER.ID}",data]'
+              delay: '0'
+              history: '0'
+              value_type: TEXT
+              trends: '0'
+              description: 'The discovered controller data.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[?(@[''durable-id''] == "{#DURABLE.ID}")].first()'
+              master_item:
+                key: me.get.controllers
+              tags:
+                - tag: component
+                  value: controller
+                - tag: component
+                  value: raw
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+            - uuid: 745a795f01db47edbe025159c06b6b9b
+              name: 'Controller [{#CONTROLLER.ID}]: Get statistics data'
+              type: DEPENDENT
+              key: 'me.get.controller_statistics["{#CONTROLLER.ID}",data]'
+              delay: '0'
+              history: '0'
+              value_type: TEXT
+              trends: '0'
+              description: 'The discovered controller statistics data.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[?(@[''durable-id''] == "{#DURABLE.ID}")].first()'
+              master_item:
+                key: me.get.controller_statistics
+              tags:
+                - tag: component
+                  value: controller
+                - tag: component
+                  value: raw
+                - tag: controller
+                  value: '{#CONTROLLER.ID}'
+          graph_prototypes:
+            - uuid: 2e32bce1414e4a0399e2ca311841c09f
+              name: 'Controller [{#CONTROLLER.ID}]: Cache: Write utilization'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.controllers.cache.write["{#CONTROLLER.ID}",util]'
+            - uuid: b85dbb1f9c8340d9afe58ceb18079a1f
+              name: 'Controller [{#CONTROLLER.ID}]: Cache usage'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.controllers.cache.read.hits["{#CONTROLLER.ID}",rate]'
+                - sortorder: '1'
+                  color: F63100
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.controllers.cache.read.misses["{#CONTROLLER.ID}",rate]'
+                - sortorder: '2'
+                  color: 00611C
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.controllers.cache.write.hits["{#CONTROLLER.ID}",rate]'
+                - sortorder: '3'
+                  color: F7941D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.controllers.cache.write.misses["{#CONTROLLER.ID}",rate]'
+            - uuid: 84ae28bc1c1d48f28e36834d9d77822b
+              name: 'Controller [{#CONTROLLER.ID}]: Controller CPU utilization'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.controllers.cpu["{#CONTROLLER.ID}",util]'
+            - uuid: f9c53c27e09e442eac37178b683a252c
+              name: 'Controller [{#CONTROLLER.ID}]: Data transfer rate'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.controllers.data_transfer.reads["{#CONTROLLER.ID}",rate]'
+                - sortorder: '1'
+                  color: F63100
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.controllers.data_transfer.writes["{#CONTROLLER.ID}",rate]'
+            - uuid: 00bafde7caa34287aeca9748bbdbe2e2
+              name: 'Controller [{#CONTROLLER.ID}]: Disk operations rate'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.controllers.iops.read["{#CONTROLLER.ID}",rate]'
+                - sortorder: '1'
+                  color: F63100
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.controllers.iops.write["{#CONTROLLER.ID}",rate]'
+          master_item:
+            key: me.get.controllers
+          lld_macro_paths:
+            - lld_macro: '{#CONTROLLER.ID}'
+              path: '$.[''controller-id'']'
+            - lld_macro: '{#DURABLE.ID}'
+              path: '$.[''durable-id'']'
+        - uuid: 4b0035a27ace4c7ba2937f6d292ff19d
+          name: 'Disks discovery'
+          type: DEPENDENT
+          key: me.disks.discovery
+          delay: '0'
+          description: 'Discover disks.'
+          item_prototypes:
+            - uuid: 4e09495044f4445582d2e478807ed80e
+              name: 'Disk [{#DURABLE.ID}]: Blocks size'
+              type: DEPENDENT
+              key: 'me.disks.blocks["{#DURABLE.ID}",size]'
+              delay: '0'
+              units: B
+              description: 'The size of a block, in bytes.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''blocksize'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.disks["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: disk
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+            - uuid: 2c7efe665c3f4802b1fdbb76c7f377f5
+              name: 'Disk [{#DURABLE.ID}]: Blocks total'
+              type: DEPENDENT
+              key: 'me.disks.blocks["{#DURABLE.ID}",total]'
+              delay: '0'
+              description: 'Total space in blocks.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''blocks'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.disks["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: disk
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+            - uuid: 5fbb416e1cf34ac7acb00d683a1a5a55
+              name: 'Disk [{#DURABLE.ID}]: Space total'
+              type: CALCULATED
+              key: 'me.disks.space["{#DURABLE.ID}",total]'
+              delay: 1h
+              units: B
+              params: 'last(//me.disks.blocks["{#DURABLE.ID}",size])*last(//me.disks.blocks["{#DURABLE.ID}",total])'
+              description: 'Total size of the disk.'
+              preprocessing:
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              tags:
+                - tag: component
+                  value: disk
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+            - uuid: 23d7318f495243c1a2d6f1c28637cd56
+              name: 'Disk [{#DURABLE.ID}]: SSD life left'
+              type: DEPENDENT
+              key: 'me.disks.ssd["{#DURABLE.ID}",life_left]'
+              delay: '0'
+              discover: NO_DISCOVER
+              units: '%'
+              description: 'The percentage of disk life remaining.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''ssd-life-left-numeric'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.disks["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: disk
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+            - uuid: a34480dc833447719db2f57a15d3a2e7
+              name: 'Disk [{#DURABLE.ID}]: Disk group'
+              type: DEPENDENT
+              key: 'me.disks["{#DURABLE.ID}",group]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'If the disk is in a disk group, the disk group name.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''disk-group'']'
+                  error_handler: DISCARD_VALUE
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.disks["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: disk
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+            - uuid: 9b47b0591c5d4baa8d1fa8f8bdfeaff3
+              name: 'Disk [{#DURABLE.ID}]: Health'
+              type: DEPENDENT
+              key: 'me.disks["{#DURABLE.ID}",health]'
+              delay: '0'
+              description: 'Disk health status.'
+              valuemap:
+                name: Health
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''health-numeric'']'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '4'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.disks["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: disk
+                - tag: component
+                  value: health
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+              trigger_prototypes:
+                - uuid: 60986796459e4f5c977ba2cbdb56b7e2
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks["{#DURABLE.ID}",health])=1'
+                  name: 'Dell PowerVault ME Series: Disk [{#DURABLE.ID}]: Disk health is in degraded state'
+                  priority: WARNING
+                  description: 'Disk health is in degraded state.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: d21ef4e5d3024d52b7f04fae90374cbf
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks["{#DURABLE.ID}",health])=2'
+                  name: 'Dell PowerVault ME Series: Disk [{#DURABLE.ID}]: Disk health is in fault state'
+                  priority: AVERAGE
+                  description: 'Disk health is in fault state.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: 24fe50f6f24b4746ac5648fc9c875912
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks["{#DURABLE.ID}",health])=3'
+                  name: 'Dell PowerVault ME Series: Disk [{#DURABLE.ID}]: Disk health is in unknown state'
+                  priority: INFO
+                  description: 'Disk health is in unknown state.'
+                  tags:
+                    - tag: scope
+                      value: notice
+            - uuid: b2220ed95a6149868c7e5b869e69e321
+              name: 'Disk [{#DURABLE.ID}]: Model'
+              type: DEPENDENT
+              key: 'me.disks["{#DURABLE.ID}",model]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'Disk model.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''model'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.disks["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: disk
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+            - uuid: 15919b7374934199bcede2aee9af571d
+              name: 'Disk [{#DURABLE.ID}]: Storage pool'
+              type: DEPENDENT
+              key: 'me.disks["{#DURABLE.ID}",pool]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'If the disk is in a pool, the pool name.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''storage-pool-name'']'
+                  error_handler: DISCARD_VALUE
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.disks["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: disk
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+            - uuid: 39770e792a3e4fc9972b91054755d094
+              name: 'Disk [{#DURABLE.ID}]: Serial number'
+              type: DEPENDENT
+              key: 'me.disks["{#DURABLE.ID}",serial_number]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'Disk serial number.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''serial-number'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.disks["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: disk
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+            - uuid: e32e0ac2bb884863b6b63fb96d18e40d
+              name: 'Disk [{#DURABLE.ID}]: Temperature'
+              type: DEPENDENT
+              key: 'me.disks["{#DURABLE.ID}",temperature]'
+              delay: '0'
+              units: '!°C'
+              description: 'Temperature of the disk.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''temperature-numeric'']'
+                  error_handler: DISCARD_VALUE
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.disks["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: disk
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+            - uuid: c4d89cba21f1439a8e949cb25512836b
+              name: 'Disk [{#DURABLE.ID}]: Temperature status'
+              type: DEPENDENT
+              key: 'me.disks["{#DURABLE.ID}",temperature_status]'
+              delay: '0'
+              description: 'Disk temperature status.'
+              valuemap:
+                name: 'Disk temperature status'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''temperature-status-numeric'']'
+                  error_handler: DISCARD_VALUE
+                - type: IN_RANGE
+                  parameters:
+                    - '1'
+                    - '3'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '4'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.disks["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: disk
+                - tag: component
+                  value: health
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+              trigger_prototypes:
+                - uuid: 3a832d7a80004ccca04550e9154e2ff9
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks["{#DURABLE.ID}",temperature_status])=2'
+                  name: 'Dell PowerVault ME Series: Disk [{#DURABLE.ID}]: Disk temperature is critically high'
+                  priority: AVERAGE
+                  description: 'Disk temperature is critically high.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: f92fa35b4cf64afe8c3189b011b6d872
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks["{#DURABLE.ID}",temperature_status])=3'
+                  name: 'Dell PowerVault ME Series: Disk [{#DURABLE.ID}]: Disk temperature is high'
+                  priority: WARNING
+                  description: 'Disk temperature is high.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: 89253a269f8746d2b2a5ee4605e65987
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks["{#DURABLE.ID}",temperature_status])=4'
+                  name: 'Dell PowerVault ME Series: Disk [{#DURABLE.ID}]: Disk temperature is unknown'
+                  priority: INFO
+                  description: 'Disk temperature is unknown.'
+                  tags:
+                    - tag: scope
+                      value: notice
+            - uuid: 50ecdb1688be467682f2ea3ca502141b
+              name: 'Disk [{#DURABLE.ID}]: Type'
+              type: DEPENDENT
+              key: 'me.disks["{#DURABLE.ID}",type]'
+              delay: '0'
+              description: |
+                Disk type:
+                SAS: Enterprise SAS spinning disk.
+                SAS MDL: Midline SAS spinning disk.
+                SSD SAS: SAS solit-state disk.
+              valuemap:
+                name: 'Disk type'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''description-numeric'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.disks["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: disk
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+            - uuid: eb61a112f57440638368e5486314241d
+              name: 'Disk [{#DURABLE.ID}]: Vendor'
+              type: DEPENDENT
+              key: 'me.disks["{#DURABLE.ID}",vendor]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'Disk vendor.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''vendor'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.disks["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: disk
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+            - uuid: 6d50bd307c0d4298b2ba701a9e5f694f
+              name: 'Disk [{#DURABLE.ID}]: Get data'
+              type: DEPENDENT
+              key: 'me.get.disks["{#DURABLE.ID}",data]'
+              delay: '0'
+              history: '0'
+              value_type: TEXT
+              trends: '0'
+              description: 'The discovered disk data.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''durable-id''] == "{#DURABLE.ID}")].first()'
+              master_item:
+                key: me.get.disks
+              tags:
+                - tag: component
+                  value: disk
+                - tag: component
+                  value: raw
+                - tag: disk
+                  value: '{#DURABLE.ID}'
+          master_item:
+            key: me.get.disks
+          lld_macro_paths:
+            - lld_macro: '{#DURABLE.ID}'
+              path: '$.[''durable-id'']'
+            - lld_macro: '{#TYPE}'
+              path: '$.[''description-numeric'']'
+          overrides:
+            - name: 'SSD life left'
+              step: '1'
+              filter:
+                conditions:
+                  - macro: '{#TYPE}'
+                    value: '8'
+                    formulaid: A
+              operations:
+                - operationobject: ITEM_PROTOTYPE
+                  operator: REGEXP
+                  value: 'SSD life left'
+                  discover: DISCOVER
+        - uuid: 3ad55b7103fb4df591493fcf1c950e42
+          name: 'Disk groups discovery'
+          type: DEPENDENT
+          key: me.disks.groups.discovery
+          delay: '0'
+          description: 'Discover disk groups.'
+          item_prototypes:
+            - uuid: f5b88eb60ff843bd8f1ca691598f6aa2
+              name: 'Disk group [{#NAME}]: Average response time: Read'
+              type: DEPENDENT
+              key: 'me.disks.groups.avg_rsp_time["{#NAME}",read]'
+              delay: '0'
+              value_type: FLOAT
+              units: s
+              description: 'Average response time for all read operations, calculated over the interval since these statistics were last requested or reset.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''avg-read-rsp-time'']'
+                - type: MULTIPLIER
+                  parameters:
+                    - '1.0E-6'
+              master_item:
+                key: 'me.get.disks.groups.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: 2d52cdf5e9a243fe8d12254462f5b1ac
+              name: 'Disk group [{#NAME}]: Average response time: Total'
+              type: DEPENDENT
+              key: 'me.disks.groups.avg_rsp_time["{#NAME}",total]'
+              delay: '0'
+              value_type: FLOAT
+              units: s
+              description: 'Average response time for read and write operations, calculated over the interval since these statistics were last requested or reset.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''avg-rsp-time'']'
+                - type: MULTIPLIER
+                  parameters:
+                    - '1.0E-6'
+              master_item:
+                key: 'me.get.disks.groups.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: ec70c9d62d2a4b8eaeeeeb5454513af0
+              name: 'Disk group [{#NAME}]: Average response time: Write'
+              type: DEPENDENT
+              key: 'me.disks.groups.avg_rsp_time["{#NAME}",write]'
+              delay: '0'
+              value_type: FLOAT
+              units: s
+              description: 'Average response time for all write operations, calculated over the interval since these statistics were last requested or reset.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''avg-write-rsp-time'']'
+                - type: MULTIPLIER
+                  parameters:
+                    - '1.0E-6'
+              master_item:
+                key: 'me.get.disks.groups.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: 088bd0945e8a47bf814c2a5c81dc3053
+              name: 'Disk group [{#NAME}]: Blocks free'
+              type: DEPENDENT
+              key: 'me.disks.groups.blocks["{#NAME}",free]'
+              delay: '0'
+              description: 'Free space in blocks.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''freespace-numeric'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.disks.groups["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: 1e3c987297b94dd49eacd65aa8497464
+              name: 'Disk group [{#NAME}]: Blocks size'
+              type: DEPENDENT
+              key: 'me.disks.groups.blocks["{#NAME}",size]'
+              delay: '0'
+              units: B
+              description: 'The size of a block, in bytes.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''blocksize'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.disks.groups["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: 4e8b54abe81e4dfeb2d991957fe9e719
+              name: 'Disk group [{#NAME}]: Blocks total'
+              type: DEPENDENT
+              key: 'me.disks.groups.blocks["{#NAME}",total]'
+              delay: '0'
+              description: 'Total space in blocks.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''blocks'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.disks.groups["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: 8d99d2085aae41ce8cc341b311f8eba6
+              name: 'Disk group [{#NAME}]: Data transfer rate: Reads'
+              type: DEPENDENT
+              key: 'me.disks.groups.data_transfer.reads["{#NAME}",rate]'
+              delay: '0'
+              value_type: FLOAT
+              units: Bps
+              description: 'The data read rate, in bytes per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''data-read-numeric'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.disks.groups.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: 6f65537ef8a94112ba67c7eb4cf86e1b
+              name: 'Disk group [{#NAME}]: Data transfer rate: Total'
+              type: DEPENDENT
+              key: 'me.disks.groups.data_transfer.total["{#NAME}",rate]'
+              delay: '0'
+              units: Bps
+              description: 'The data transfer rate, in bytes per second, calculated over the interval since these statistics were last requested or reset. This value will be zero if it has not been requested or reset since a controller restart.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''bytes-per-second-numeric'']'
+              master_item:
+                key: 'me.get.disks.groups.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: 01b3dd368ce0433e950a436de0868f32
+              name: 'Disk group [{#NAME}]: Data transfer rate: Writes'
+              type: DEPENDENT
+              key: 'me.disks.groups.data_transfer.writes["{#NAME}",rate]'
+              delay: '0'
+              value_type: FLOAT
+              units: Bps
+              description: 'The data write rate, in bytes per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''data-written-numeric'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.disks.groups.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: cbb649e0f4c64fa3a7e6e34c6cd4e6df
+              name: 'Disk group [{#NAME}]: IOPS, read rate'
+              type: DEPENDENT
+              key: 'me.disks.groups.iops.read["{#NAME}",rate]'
+              delay: '0'
+              value_type: FLOAT
+              units: '!r/s'
+              description: 'Number of read operations per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''number-of-reads'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.disks.groups.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: 2461a8782ce7429fb142b050b0fbe434
+              name: 'Disk group [{#NAME}]: IOPS, total rate'
+              type: DEPENDENT
+              key: 'me.disks.groups.iops.total["{#NAME}",rate]'
+              delay: '0'
+              units: '!iops'
+              description: 'Input/output operations per second, calculated over the interval since these statistics were last requested or reset. This value will be zero if it has not been requested or reset since a controller restart.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''iops'']'
+              master_item:
+                key: 'me.get.disks.groups.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: dd935fa44a654952b9eb6c23fe7aafc6
+              name: 'Disk group [{#NAME}]: IOPS, write rate'
+              type: DEPENDENT
+              key: 'me.disks.groups.iops.write["{#NAME}",rate]'
+              delay: '0'
+              value_type: FLOAT
+              units: '!w/s'
+              description: 'Number of write operations per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''number-of-writes'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.disks.groups.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: a2849e87a19541d19330d6a28ccd7a2d
+              name: 'Disk group [{#NAME}]: RAID type'
+              type: DEPENDENT
+              key: 'me.disks.groups.raid["{#NAME}",type]'
+              delay: '0'
+              description: 'The RAID level of the disk group.'
+              valuemap:
+                name: 'RAID type'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''raidtype-numeric'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.disks.groups["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: 350a764b4abc41e9bafaadbaacd7ea34
+              name: 'Disk group [{#NAME}]: Space free'
+              type: CALCULATED
+              key: 'me.disks.groups.space["{#NAME}",free]'
+              units: B
+              params: 'last(//me.disks.groups.blocks["{#NAME}",size])*last(//me.disks.groups.blocks["{#NAME}",free])'
+              description: 'The free space in the disk group.'
+              preprocessing:
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: bc1d2e407af34c4a8de7229c635081fc
+              name: 'Disk group [{#NAME}]: Pool space used'
+              type: DEPENDENT
+              key: 'me.disks.groups.space["{#NAME}",pool_util]'
+              delay: '0'
+              units: '%'
+              description: 'The percentage of pool capacity that the disk group occupies.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''pool-percentage'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.disks.groups["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: 3f39c40ea4474303850e1b69c995f672
+              name: 'Disk group [{#NAME}]: Space total'
+              type: CALCULATED
+              key: 'me.disks.groups.space["{#NAME}",total]'
+              units: B
+              params: 'last(//me.disks.groups.blocks["{#NAME}",size])*last(//me.disks.groups.blocks["{#NAME}",total])'
+              description: 'The capacity of the disk group.'
+              preprocessing:
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: 21a0f9a04a7a451ca3d8540f43aa73b2
+              name: 'Disk group [{#NAME}]: Space utilization'
+              type: CALCULATED
+              key: 'me.disks.groups.space["{#NAME}",util]'
+              value_type: FLOAT
+              units: '%'
+              params: '100-last(//me.disks.groups.space["{#NAME}",free])/last(//me.disks.groups.space["{#NAME}",total])*100'
+              description: 'The space utilization percentage in the disk group.'
+              preprocessing:
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+              trigger_prototypes:
+                - uuid: 2ac99495c8794e8482eda0339f3de701
+                  expression: 'min(/Dell PowerVault ME Series by HTTP/me.disks.groups.space["{#NAME}",util],5m)>{$DELL.ME.DISKS.GROUP.PUSED.MAX.CRIT:"{#NAME}"}'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group space is critically low'
+                  event_name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group space is critically low (used > {$DELL.ME.DISKS.GROUP.PUSED.MAX.CRIT:"{#NAME}"}%)'
+                  priority: AVERAGE
+                  description: 'Disk group is running low on free space (less than {$DELL.ME.DISKS.GROUP.PUSED.MAX.CRIT:"{#NAME}"}% available).'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: 476fa3fde73e47b39f8e95c780883fc7
+                  expression: 'min(/Dell PowerVault ME Series by HTTP/me.disks.groups.space["{#NAME}",util],5m)>{$DELL.ME.DISKS.GROUP.PUSED.MAX.WARN:"{#NAME}"}'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group space is low'
+                  event_name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group space is low (used > {$DELL.ME.DISKS.GROUP.PUSED.MAX.WARN:"{#NAME}"}%)'
+                  priority: WARNING
+                  description: 'Disk group is running low on free space (less than {$DELL.ME.DISKS.GROUP.PUSED.MAX.WARN:"{#NAME}"}% available).'
+                  dependencies:
+                    - name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group space is critically low'
+                      expression: 'min(/Dell PowerVault ME Series by HTTP/me.disks.groups.space["{#NAME}",util],5m)>{$DELL.ME.DISKS.GROUP.PUSED.MAX.CRIT:"{#NAME}"}'
+                  tags:
+                    - tag: scope
+                      value: performance
+            - uuid: c1c4376a2319487481ba6334d46cfe6f
+              name: 'Disk group [{#NAME}]: Disks count'
+              type: DEPENDENT
+              key: 'me.disks.groups["{#NAME}",disk_count]'
+              delay: '0'
+              description: 'Number of disks in the disk group.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''diskcount'']'
+                  error_handler: DISCARD_VALUE
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.disks.groups["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: 62aeeddd44aa43ed9ca8d0c920d7e293
+              name: 'Disk group [{#NAME}]: Health'
+              type: DEPENDENT
+              key: 'me.disks.groups["{#NAME}",health]'
+              delay: '0'
+              description: 'Disk group health.'
+              valuemap:
+                name: Health
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''health-numeric'']'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '4'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.disks.groups["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: component
+                  value: health
+                - tag: disk-group
+                  value: '{#NAME}'
+              trigger_prototypes:
+                - uuid: e96c626045e2405a959d928bf9da297b
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks.groups["{#NAME}",health])=1'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group health is in degraded state'
+                  priority: WARNING
+                  description: 'Disk group health is in degraded state.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: 44807df43c6d4f918843980e4a0430d6
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks.groups["{#NAME}",health])=2'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group health is in fault state'
+                  priority: AVERAGE
+                  description: 'Disk group health is in fault state.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: 76c5bfe977b548e781eb6ac325295d7e
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks.groups["{#NAME}",health])=3'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group health is in unknown state'
+                  priority: INFO
+                  description: 'Disk group health is in unknown state.'
+                  tags:
+                    - tag: scope
+                      value: notice
+            - uuid: 26062b86670a4e5c992616c31d0897d5
+              name: 'Disk group [{#NAME}]: Status'
+              type: DEPENDENT
+              key: 'me.disks.groups["{#NAME}",status]'
+              delay: '0'
+              description: |
+                The status of the disk group:
+                
+                - CRIT: Critical. The disk group is online but isn't fault tolerant because some of it's disks are down.
+                - DMGD: Damaged. The disk group is online and fault tolerant, but some of it's disks are damaged.
+                - FTDN: Fault tolerant with a down disk.The disk group is online and fault tolerant, but some of it's disks are down.
+                - FTOL: Fault tolerant.
+                - MSNG: Missing. The disk group is online and fault tolerant, but some of it's disks are missing.
+                - OFFL: Offline. Either the disk group is using offline initialization, or it's disks are down and data may be lost.
+                - QTCR: Quarantined critical. The disk group is critical with at least one inaccessible disk. For example, two disks are inaccessible in a RAID 6 disk group or one disk is inaccessible for other fault-tolerant RAID levels. If the inaccessible disks come online or if after 60 seconds from being quarantined the disk group is QTCRor QTDN, the disk group is automatically dequarantined.
+                - QTDN: Quarantined with a down disk. The RAID6 disk group has one inaccessible disk. The disk group is fault tolerant but degraded. If the inaccessible disks come online or if after 60 seconds from being quarantined the disk group is QTCRor QTDN, the disk group is automatically dequarantined.
+                - QTOF: Quarantined offline. The disk group is offline with multiple inaccessible disks causing user data to be incomplete, or is an NRAID or RAID 0 disk group.
+                - QTUN: Quarantined unsupported. The disk group contains data in a format that is not supported by this system. For example, this system does not support linear disk groups.
+                - STOP: The disk group is stopped.
+                - UNKN: Unknown.
+                - UP: Up. The disk group is online and does not have fault-tolerant attributes.
+              valuemap:
+                name: 'Disk group status'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''status-numeric'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.disks.groups["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: component
+                  value: health
+                - tag: disk-group
+                  value: '{#NAME}'
+              trigger_prototypes:
+                - uuid: 15eb3db87ccc48169bdfc31569932e46
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks.groups["{#NAME}",status])=9'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group has damaged disks'
+                  priority: AVERAGE
+                  description: 'The disk group is online and fault tolerant, but some of it''s disks are damaged.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: 8174f7422abc4149912a8c29d8645e8e
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks.groups["{#NAME}",status])=8'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group has missing disks'
+                  priority: AVERAGE
+                  description: 'The disk group is online and fault tolerant, but some of it''s disks are missing.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: 20148ac43daa437d96c46adf23105622
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks.groups["{#NAME}",status])=1'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group is fault tolerant with a down disk'
+                  priority: AVERAGE
+                  description: 'The disk group is online and fault tolerant, but some of it''s disks are down.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: 4ca84a4203304aeba8a82736db21afbe
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks.groups["{#NAME}",status])=3'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group is offline'
+                  priority: AVERAGE
+                  description: 'Either the disk group is using offline initialization, or it''s disks are down and data may be lost.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: c821922d0b514c2292e421b67a472143
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks.groups["{#NAME}",status])=4'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group is quarantined critical'
+                  priority: AVERAGE
+                  description: 'The disk group is critical with at least one inaccessible disk. For example, two disks are inaccessible in a RAID 6 disk group or one disk is inaccessible for other fault-tolerant RAID levels. If the inaccessible disks come online or if after 60 seconds from being quarantined the disk group is QTCRor QTDN, the disk group is automatically dequarantined.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: 0763a18f0d5349739423e99afa889d38
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks.groups["{#NAME}",status])=5'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group is quarantined offline'
+                  priority: AVERAGE
+                  description: 'The disk group is offline with multiple inaccessible disks causing user data to be incomplete, or is an NRAID or RAID 0 disk group.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: 594d36e3df15428fb84b785f961b8ad2
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks.groups["{#NAME}",status])=5'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group is quarantined unsupported'
+                  priority: AVERAGE
+                  description: 'The disk group contains data in a format that is not supported by this system. For example, this system does not support linear disk groups.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: 50b995984fdf4595aea4aea677203c6a
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks.groups["{#NAME}",status])=6'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group is quarantined with an inaccessible disk'
+                  priority: AVERAGE
+                  description: 'The RAID6 disk group has one inaccessible disk. The disk group is fault tolerant but degraded. If the inaccessible disks come online or if after 60 seconds from being quarantined the disk group is QTCRor QTDN, the disk group is automatically dequarantined.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: b54f9e14cd334b4784591e378dc23727
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks.groups["{#NAME}",status])=7'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group is stopped'
+                  priority: AVERAGE
+                  description: 'The disk group is stopped.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: ebb41b7370e24ef999d1116b53ee7d24
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.disks.groups["{#NAME}",status])=2'
+                  name: 'Dell PowerVault ME Series: Disk group [{#NAME}]: Disk group status is critical'
+                  priority: AVERAGE
+                  description: 'The disk group is online but isn''t fault tolerant because some of its disks are down.'
+                  tags:
+                    - tag: scope
+                      value: performance
+            - uuid: 3ec06f1fc0cd406f886f2b6b7aec6c09
+              name: 'Disk group [{#NAME}]: Get statistics data'
+              type: DEPENDENT
+              key: 'me.get.disks.groups.statistics["{#NAME}",data]'
+              delay: '0'
+              history: '0'
+              value_type: TEXT
+              trends: '0'
+              description: 'The discovered disk group statistics data.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[?(@[''name''] == "{#NAME}")].first()'
+              master_item:
+                key: me.disks.get.groups.statistics
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: component
+                  value: raw
+                - tag: disk-group
+                  value: '{#NAME}'
+            - uuid: 54b5ea6c887d46eb8db271514bfd7855
+              name: 'Disk group [{#NAME}]: Get data'
+              type: DEPENDENT
+              key: 'me.get.disks.groups["{#NAME}",data]'
+              delay: '0'
+              history: '0'
+              value_type: TEXT
+              trends: '0'
+              description: 'The discovered disk group data.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[?(@[''name''] == "{#NAME}")].first()'
+              master_item:
+                key: me.get.disks.groups
+              tags:
+                - tag: component
+                  value: disk-group
+                - tag: component
+                  value: raw
+                - tag: disk-group
+                  value: '{#NAME}'
+          graph_prototypes:
+            - uuid: 975b90edc9e1400aa63d5ce283a732ca
+              name: 'Disk group [{#NAME}]: Average response time'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.disks.groups.avg_rsp_time["{#NAME}",read]'
+                - sortorder: '1'
+                  color: F63100
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.disks.groups.avg_rsp_time["{#NAME}",write]'
+            - uuid: 57d827c9b96d41e3a6ae81d97ce6b8b8
+              name: 'Disk group [{#NAME}]: Data transfer rate'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.disks.groups.data_transfer.reads["{#NAME}",rate]'
+                - sortorder: '1'
+                  color: F63100
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.disks.groups.data_transfer.writes["{#NAME}",rate]'
+            - uuid: d9c2cf1743a2401e949273e59f773c7b
+              name: 'Disk group [{#NAME}]: Disk operations rate'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.disks.groups.iops.read["{#NAME}",rate]'
+                - sortorder: '1'
+                  color: F63100
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.disks.groups.iops.write["{#NAME}",rate]'
+            - uuid: 47dda7e227164f2686d46c61bfe2fda6
+              name: 'Disk group [{#NAME}]: Space utilization'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.disks.groups.space["{#NAME}",free]'
+                - sortorder: '1'
+                  color: F63100
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.disks.groups.space["{#NAME}",total]'
+          master_item:
+            key: me.get.disks.groups
+          lld_macro_paths:
+            - lld_macro: '{#NAME}'
+              path: '$.[''name'']'
+        - uuid: 9f10f4a05b8c49b894db3c43e8eb571e
+          name: 'Enclosures discovery'
+          type: DEPENDENT
+          key: me.enclosures.discovery
+          delay: '0'
+          description: 'Discover enclosures.'
+          item_prototypes:
+            - uuid: 5c4763b82b3c4de5a0e15593407b122f
+              name: 'Enclosure [{#DURABLE.ID}]: Health'
+              type: DEPENDENT
+              key: 'me.enclosures["{#DURABLE.ID}",health]'
+              delay: '0'
+              description: 'Enclosure health.'
+              valuemap:
+                name: Health
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''health-numeric'']'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '4'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.enclosures["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: enclosure
+                - tag: component
+                  value: health
+                - tag: enclosure
+                  value: '{#DURABLE.ID}'
+              trigger_prototypes:
+                - uuid: d03baa3bc55f4b03993e56861b7dc1f2
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.enclosures["{#DURABLE.ID}",health])=1'
+                  name: 'Dell PowerVault ME Series: Enclosure [{#DURABLE.ID}]: Enclosure health is in degraded state'
+                  priority: WARNING
+                  description: 'Enclosure health is in degraded state.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: c5a5293568424a6fb583fb79dcbef004
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.enclosures["{#DURABLE.ID}",health])=2'
+                  name: 'Dell PowerVault ME Series: Enclosure [{#DURABLE.ID}]: Enclosure health is in fault state'
+                  priority: AVERAGE
+                  description: 'Enclosure health is in fault state.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: d49abfc70c6b4be782e79124345e6ac2
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.enclosures["{#DURABLE.ID}",health])=3'
+                  name: 'Dell PowerVault ME Series: Enclosure [{#DURABLE.ID}]: Enclosure health is in unknown state'
+                  priority: INFO
+                  description: 'Enclosure health is in unknown state.'
+                  tags:
+                    - tag: scope
+                      value: notice
+            - uuid: 2d6cf6c5b16c4cb29ec52ad975d01076
+              name: 'Enclosure [{#DURABLE.ID}]: Midplane serial number'
+              type: DEPENDENT
+              key: 'me.enclosures["{#DURABLE.ID}",midplane_serial_number]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'Midplane serial number.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''midplane-serial-number'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.enclosures["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: enclosure
+                - tag: enclosure
+                  value: '{#DURABLE.ID}'
+            - uuid: 731ae398f2454896a4a3e1b0da4f9802
+              name: 'Enclosure [{#DURABLE.ID}]: Model'
+              type: DEPENDENT
+              key: 'me.enclosures["{#DURABLE.ID}",model]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'Enclosure model.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''model'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.enclosures["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: enclosure
+                - tag: enclosure
+                  value: '{#DURABLE.ID}'
+            - uuid: 8e45def9f0434ea99dd83d7a35487938
+              name: 'Enclosure [{#DURABLE.ID}]: Part number'
+              type: DEPENDENT
+              key: 'me.enclosures["{#DURABLE.ID}",part_number]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'Enclosure part number.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''part-number'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.enclosures["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: enclosure
+                - tag: enclosure
+                  value: '{#DURABLE.ID}'
+            - uuid: c12496d08ae34288974e364571369892
+              name: 'Enclosure [{#DURABLE.ID}]: Power'
+              type: DEPENDENT
+              key: 'me.enclosures["{#DURABLE.ID}",power]'
+              delay: '0'
+              value_type: FLOAT
+              units: W
+              description: 'Enclosure power in watts.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''enclosure-power'']'
+              master_item:
+                key: 'me.get.enclosures["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: enclosure
+                - tag: enclosure
+                  value: '{#DURABLE.ID}'
+            - uuid: a07e9a747d2d4774a2bb27054b0fb1e7
+              name: 'Enclosure [{#DURABLE.ID}]: Status'
+              type: DEPENDENT
+              key: 'me.enclosures["{#DURABLE.ID}",status]'
+              delay: '0'
+              description: 'Enclosure status.'
+              valuemap:
+                name: 'Enclosure status'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''status-numeric'']'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '6'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.enclosures["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: enclosure
+                - tag: component
+                  value: health
+                - tag: enclosure
+                  value: '{#DURABLE.ID}'
+              trigger_prototypes:
+                - uuid: bd61876cfd24488693643cfbc261cef8
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.enclosures["{#DURABLE.ID}",status])=2'
+                  name: 'Dell PowerVault ME Series: Enclosure [{#DURABLE.ID}]: Enclosure has critical status'
+                  priority: HIGH
+                  description: 'Enclosure has critical status.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: 338bbc3546ff4f75b0c80b93679f1fc4
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.enclosures["{#DURABLE.ID}",status])=6'
+                  name: 'Dell PowerVault ME Series: Enclosure [{#DURABLE.ID}]: Enclosure has unknown status'
+                  priority: INFO
+                  description: 'Enclosure has unknown status.'
+                  tags:
+                    - tag: scope
+                      value: notice
+                - uuid: 87a186b96ff34fcda434b5bd1149936b
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.enclosures["{#DURABLE.ID}",status])=3'
+                  name: 'Dell PowerVault ME Series: Enclosure [{#DURABLE.ID}]: Enclosure has warning status'
+                  priority: WARNING
+                  description: 'Enclosure has warning status.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: a2a161f1dc124509905d67901a0f9f99
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.enclosures["{#DURABLE.ID}",status])=7'
+                  name: 'Dell PowerVault ME Series: Enclosure [{#DURABLE.ID}]: Enclosure is unavailable'
+                  priority: HIGH
+                  description: 'Enclosure is unavailable.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: aff7eb2f776d404eacaa2ad0d267d019
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.enclosures["{#DURABLE.ID}",status])=4'
+                  name: 'Dell PowerVault ME Series: Enclosure [{#DURABLE.ID}]: Enclosure is unrecoverable'
+                  priority: HIGH
+                  description: 'Enclosure is unrecoverable.'
+                  tags:
+                    - tag: scope
+                      value: availability
+            - uuid: d6c4b57296c3409bafcf5dfd3eb4affa
+              name: 'Enclosure [{#DURABLE.ID}]: Get data'
+              type: DEPENDENT
+              key: 'me.get.enclosures["{#DURABLE.ID}",data]'
+              delay: '0'
+              history: '0'
+              value_type: TEXT
+              trends: '0'
+              description: 'The discovered enclosure data.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''durable-id''] == "{#DURABLE.ID}")].first()'
+              master_item:
+                key: me.get.enclosures
+              tags:
+                - tag: component
+                  value: enclosure
+                - tag: component
+                  value: raw
+                - tag: enclosure
+                  value: '{#DURABLE.ID}'
+          master_item:
+            key: me.get.enclosures
+          lld_macro_paths:
+            - lld_macro: '{#DURABLE.ID}'
+              path: '$.[''durable-id'']'
+        - uuid: 8c027c192c0940ddb9ad710e7e4ce36e
+          name: 'Fans discovery'
+          type: DEPENDENT
+          key: me.fans.discovery
+          delay: '0'
+          description: 'Discover fans.'
+          item_prototypes:
+            - uuid: f8a62affa14a4194908ca8863df28470
+              name: 'Fan [{#DURABLE.ID}]: Health'
+              type: DEPENDENT
+              key: 'me.fans["{#DURABLE.ID}",health]'
+              delay: '0'
+              description: 'Fan health status.'
+              valuemap:
+                name: Health
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''health-numeric'']'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '4'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.fans["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: fan
+                - tag: component
+                  value: health
+                - tag: fan
+                  value: '{#DURABLE.ID}'
+              trigger_prototypes:
+                - uuid: 3ab700395d1f4b9a855c0cc8f8e4917d
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.fans["{#DURABLE.ID}",health])=1'
+                  name: 'Dell PowerVault ME Series: Fan [{#DURABLE.ID}]: Fan health is in degraded state'
+                  priority: WARNING
+                  description: 'Fan health is in degraded state.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: ed1d5f9ff9b24d87a9e3b8c58e8d6112
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.fans["{#DURABLE.ID}",health])=2'
+                  name: 'Dell PowerVault ME Series: Fan [{#DURABLE.ID}]: Fan health is in fault state'
+                  priority: AVERAGE
+                  description: 'Fan health is in fault state.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: 100c5993fff341f6bb8409a68e51a8fd
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.fans["{#DURABLE.ID}",health])=3'
+                  name: 'Dell PowerVault ME Series: Fan [{#DURABLE.ID}]: Fan health is in unknown state'
+                  priority: INFO
+                  description: 'Fan health is in unknown state.'
+                  tags:
+                    - tag: scope
+                      value: notice
+            - uuid: 61db7629f4614a728cea0ba0672f4753
+              name: 'Fan [{#DURABLE.ID}]: Speed'
+              type: DEPENDENT
+              key: 'me.fans["{#DURABLE.ID}",speed]'
+              delay: '0'
+              units: '!RPM'
+              description: 'Fan speed (revolutions per minute).'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''speed'']'
+              master_item:
+                key: 'me.get.fans["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: fan
+                - tag: fan
+                  value: '{#DURABLE.ID}'
+            - uuid: 27a5390d780a4a3e8ade94132f717ef2
+              name: 'Fan [{#DURABLE.ID}]: Status'
+              type: DEPENDENT
+              key: 'me.fans["{#DURABLE.ID}",status]'
+              delay: '0'
+              description: 'Fan status.'
+              valuemap:
+                name: 'Fan status'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''status-numeric'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.fans["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: fan
+                - tag: component
+                  value: health
+                - tag: fan
+                  value: '{#DURABLE.ID}'
+              trigger_prototypes:
+                - uuid: 04fa715562ff4bc2a0520dbc01d64098
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.fans["{#DURABLE.ID}",status])=1'
+                  name: 'Dell PowerVault ME Series: Fan [{#DURABLE.ID}]: Fan has error status'
+                  priority: AVERAGE
+                  description: 'Fan has error status.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: 26e5059afbe14ef1acb7215d6660b5ea
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.fans["{#DURABLE.ID}",status])=3'
+                  name: 'Dell PowerVault ME Series: Fan [{#DURABLE.ID}]: Fan is missing'
+                  priority: INFO
+                  description: 'Fan is missing.'
+                  tags:
+                    - tag: scope
+                      value: notice
+                - uuid: 9b0b096c008f49d8ab191830ec429258
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.fans["{#DURABLE.ID}",status])=2'
+                  name: 'Dell PowerVault ME Series: Fan [{#DURABLE.ID}]: Fan is off'
+                  priority: WARNING
+                  description: 'Fan is off.'
+                  tags:
+                    - tag: scope
+                      value: availability
+            - uuid: 8849286019744cf5873885c3bd68e3b4
+              name: 'Fan [{#DURABLE.ID}]: Get data'
+              type: DEPENDENT
+              key: 'me.get.fans["{#DURABLE.ID}",data]'
+              delay: '0'
+              history: '0'
+              value_type: TEXT
+              trends: '0'
+              description: 'The discovered fan data.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''durable-id''] == "{#DURABLE.ID}")].first()'
+              master_item:
+                key: me.get.fans
+              tags:
+                - tag: component
+                  value: fan
+                - tag: component
+                  value: raw
+                - tag: fan
+                  value: '{#DURABLE.ID}'
+          graph_prototypes:
+            - uuid: 01d62a0047274543b5034b61ca139450
+              name: 'Fan [{#DURABLE.ID}]: Speed'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.fans["{#DURABLE.ID}",speed]'
+          master_item:
+            key: me.get.fans
+          lld_macro_paths:
+            - lld_macro: '{#DURABLE.ID}'
+              path: '$.[''durable-id'']'
+        - uuid: d29f203b1e284a7793f4faec301a155c
+          name: 'FRU discovery'
+          type: DEPENDENT
+          key: me.frus.discovery
+          delay: '0'
+          filter:
+            conditions:
+              - macro: '{#TYPE}'
+                value: ^(POWER_SUPPLY|RAID_IOM|CHASSIS_MIDPLANE)$
+                operator: NOT_MATCHES_REGEX
+                formulaid: A
+          description: 'Discover FRU.'
+          item_prototypes:
+            - uuid: ea4badc765864e11912669189ede1da3
+              name: 'FRU [{#ENCLOSURE.ID}: {#LOCATION}]: Part number'
+              type: DEPENDENT
+              key: 'me.frus["{#ENCLOSURE.ID}:{#LOCATION}",part_number]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: '{#DESCRIPTION}. Part number of the FRU.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''part-number'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.frus["{#ENCLOSURE.ID}:{#LOCATION}",data]'
+              tags:
+                - tag: component
+                  value: fru
+                - tag: fru
+                  value: 'Enclosure {#ENCLOSURE.ID}: {#LOCATION}'
+            - uuid: 8e1b9c8ac2cc43d88508b3368e05b7ff
+              name: 'FRU [{#ENCLOSURE.ID}: {#LOCATION}]: Serial number'
+              type: DEPENDENT
+              key: 'me.frus["{#ENCLOSURE.ID}:{#LOCATION}",serial_number]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: '{#DESCRIPTION}. FRU serial number.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''serial-number'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.frus["{#ENCLOSURE.ID}:{#LOCATION}",data]'
+              tags:
+                - tag: component
+                  value: fru
+                - tag: fru
+                  value: 'Enclosure {#ENCLOSURE.ID}: {#LOCATION}'
+            - uuid: 00894f89458a4839ba089370ea2e3f57
+              name: 'FRU [{#ENCLOSURE.ID}: {#LOCATION}]: Status'
+              type: DEPENDENT
+              key: 'me.frus["{#ENCLOSURE.ID}:{#LOCATION}",status]'
+              delay: '0'
+              description: |
+                {#DESCRIPTION}. FRU status:
+                
+                Absent: The FRU is not present.
+                Fault: The FRU's health is Degraded or Fault.
+                Invalid data: The FRU ID data is invalid. The FRU's EEPROM is improperly programmed.
+                OK: The FRU is operating normally.
+                Power off: The FRU is powered off.
+              valuemap:
+                name: 'FRU status'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''fru-status-numeric'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.frus["{#ENCLOSURE.ID}:{#LOCATION}",data]'
+              tags:
+                - tag: component
+                  value: fru
+                - tag: component
+                  value: health
+                - tag: fru
+                  value: 'Enclosure {#ENCLOSURE.ID}: {#LOCATION}'
+              trigger_prototypes:
+                - uuid: 8e5cb46733ac437c9ccbaa504a7d2e10
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.frus["{#ENCLOSURE.ID}:{#LOCATION}",status])=0'
+                  name: 'Dell PowerVault ME Series: FRU [{#ENCLOSURE.ID}: {#LOCATION}]: FRU ID data is invalid'
+                  priority: WARNING
+                  description: 'The FRU ID data is invalid. The FRU''s EEPROM is improperly programmed.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: 80b7671eca0b410592d96ea5d3dfbbcb
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.frus["{#ENCLOSURE.ID}:{#LOCATION}",status])=1'
+                  name: 'Dell PowerVault ME Series: FRU [{#ENCLOSURE.ID}: {#LOCATION}]: FRU status is Degraded or Fault'
+                  priority: AVERAGE
+                  description: 'FRU status is Degraded or Fault.'
+                  tags:
+                    - tag: scope
+                      value: availability
+            - uuid: be2d28054d134678b394bbc49cc268b3
+              name: 'FRU [{#ENCLOSURE.ID}: {#LOCATION}]: Get data'
+              type: DEPENDENT
+              key: 'me.get.frus["{#ENCLOSURE.ID}:{#LOCATION}",data]'
+              delay: '0'
+              history: '0'
+              value_type: TEXT
+              trends: '0'
+              description: 'The discovered FRU data.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''name''] == "{#TYPE}")].first()'
+              master_item:
+                key: me.get.fru
+              tags:
+                - tag: component
+                  value: fru
+                - tag: component
+                  value: raw
+                - tag: fru
+                  value: 'Enclosure {#ENCLOSURE.ID}: {#LOCATION}'
+          master_item:
+            key: me.get.fru
+          lld_macro_paths:
+            - lld_macro: '{#DESCRIPTION}'
+              path: '$.[''description'']'
+            - lld_macro: '{#ENCLOSURE.ID}'
+              path: '$.[''enclosure-id'']'
+            - lld_macro: '{#LOCATION}'
+              path: '$.[''fru-location'']'
+            - lld_macro: '{#TYPE}'
+              path: '$.[''name'']'
+        - uuid: 47950c3af07c46968dc4a58d1e6e9832
+          name: 'Pools discovery'
+          type: DEPENDENT
+          key: me.pools.discovery
+          delay: '0'
+          description: 'Discover pools.'
+          item_prototypes:
+            - uuid: 7a6b39dd4eac4a008f4e9297d34a5abc
+              name: 'Pool [{#NAME}]: Get data'
+              type: DEPENDENT
+              key: 'me.get.pools["{#NAME}",data]'
+              delay: '0'
+              history: '0'
+              value_type: TEXT
+              trends: '0'
+              description: 'The discovered pool data.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''name''] == "{#NAME}")].first()'
+              master_item:
+                key: me.get.pools
+              tags:
+                - tag: component
+                  value: pool
+                - tag: component
+                  value: raw
+                - tag: pool
+                  value: '{#NAME}'
+            - uuid: d1887e2f95c84d599d9d6eda1eecd667
+              name: 'Pool [{#NAME}]: Blocks available'
+              type: DEPENDENT
+              key: 'me.pools.blocks["{#NAME}",available]'
+              delay: '0'
+              description: 'Available space in blocks.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''total-avail-numeric'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.pools["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: pool
+                - tag: pool
+                  value: '{#NAME}'
+            - uuid: 849688f280af4dc4891ad13c508d2c82
+              name: 'Pool [{#NAME}]: Blocks size'
+              type: DEPENDENT
+              key: 'me.pools.blocks["{#NAME}",size]'
+              delay: '0'
+              units: B
+              description: 'The size of a block, in bytes.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''blocksize'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.pools["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: pool
+                - tag: pool
+                  value: '{#NAME}'
+            - uuid: 2087a8b194224a5c99c8946db7b3271e
+              name: 'Pool [{#NAME}]: Blocks total'
+              type: DEPENDENT
+              key: 'me.pools.blocks["{#NAME}",total]'
+              delay: '0'
+              description: 'Total space in blocks.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''total-size-numeric'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.pools["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: pool
+                - tag: pool
+                  value: '{#NAME}'
+            - uuid: 596c94fbf9da44cdb0e7d2b85c413a8f
+              name: 'Pool [{#NAME}]: Space free'
+              type: CALCULATED
+              key: 'me.pools.space["{#NAME}",free]'
+              units: B
+              params: 'last(//me.pools.blocks["{#NAME}",size])*last(//me.pools.blocks["{#NAME}",available])'
+              description: 'The free space in the pool.'
+              preprocessing:
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              tags:
+                - tag: component
+                  value: pool
+                - tag: pool
+                  value: '{#NAME}'
+            - uuid: 074dd1f789114dae8d7b371a41900177
+              name: 'Pool [{#NAME}]: Space total'
+              type: CALCULATED
+              key: 'me.pools.space["{#NAME}",total]'
+              units: B
+              params: 'last(//me.pools.blocks["{#NAME}",size])*last(//me.pools.blocks["{#NAME}",total])'
+              description: 'The capacity of the pool.'
+              preprocessing:
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              tags:
+                - tag: component
+                  value: pool
+                - tag: pool
+                  value: '{#NAME}'
+            - uuid: 443acbc8b22248688683c0bdd0600304
+              name: 'Pool [{#NAME}]: Space utilization'
+              type: CALCULATED
+              key: 'me.pools.space["{#NAME}",util]'
+              value_type: FLOAT
+              units: '%'
+              params: '100-last(//me.pools.space["{#NAME}",free])/last(//me.pools.space["{#NAME}",total])*100'
+              description: 'The space utilization percentage in the pool.'
+              preprocessing:
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              tags:
+                - tag: component
+                  value: pool
+                - tag: pool
+                  value: '{#NAME}'
+              trigger_prototypes:
+                - uuid: 963a443fb5fd44ef95904fe5feedef3c
+                  expression: 'min(/Dell PowerVault ME Series by HTTP/me.pools.space["{#NAME}",util],5m)>{$DELL.ME.POOL.PUSED.MAX.CRIT:"{#NAME}"}'
+                  name: 'Dell PowerVault ME Series: Pool [{#NAME}]: Pool space is critically low'
+                  event_name: 'Dell PowerVault ME Series: Pool [{#NAME}]: Pool space is critically low (used > {$DELL.ME.POOL.PUSED.MAX.CRIT:"{#NAME}"}%)'
+                  priority: AVERAGE
+                  description: 'Pool is running low on free space (less than {$DELL.ME.POOL.PUSED.MAX.CRIT:"{#NAME}"}% available).'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: 683bbcd8a6aa42be8299a760c32f3544
+                  expression: 'min(/Dell PowerVault ME Series by HTTP/me.pools.space["{#NAME}",util],5m)>{$DELL.ME.POOL.PUSED.MAX.WARN:"{#NAME}"}'
+                  name: 'Dell PowerVault ME Series: Pool [{#NAME}]: Pool space is low'
+                  event_name: 'Dell PowerVault ME Series: Pool [{#NAME}]: Pool space is low (used > {$DELL.ME.POOL.PUSED.MAX.WARN:"{#NAME}"}%)'
+                  priority: WARNING
+                  description: 'Pool is running low on free space (less than {$DELL.ME.POOL.PUSED.MAX.WARN:"{#NAME}"}% available).'
+                  dependencies:
+                    - name: 'Dell PowerVault ME Series: Pool [{#NAME}]: Pool space is critically low'
+                      expression: 'min(/Dell PowerVault ME Series by HTTP/me.pools.space["{#NAME}",util],5m)>{$DELL.ME.POOL.PUSED.MAX.CRIT:"{#NAME}"}'
+                  tags:
+                    - tag: scope
+                      value: performance
+            - uuid: ebbbdaf971e449daa9360d747cc9e438
+              name: 'Pool [{#NAME}]: Health'
+              type: DEPENDENT
+              key: 'me.pools["{#NAME}",health]'
+              delay: '0'
+              description: 'Pool health.'
+              valuemap:
+                name: Health
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''health-numeric'']'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '4'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.pools["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: health
+                - tag: component
+                  value: pool
+                - tag: pool
+                  value: '{#NAME}'
+              trigger_prototypes:
+                - uuid: 6899eff368a544f9b64b8f6415ab0415
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.pools["{#NAME}",health])=1'
+                  name: 'Dell PowerVault ME Series: Pool [{#NAME}]: Pool health is in degraded state'
+                  priority: WARNING
+                  description: 'Pool health is in degraded state.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: 42330d992fca4633bcd342cd8df0a63d
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.pools["{#NAME}",health])=2'
+                  name: 'Dell PowerVault ME Series: Pool [{#NAME}]: Pool health is in fault state'
+                  priority: AVERAGE
+                  description: 'Pool health is in fault state.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: 894e467c569a4f75af03b13366f83d6f
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.pools["{#NAME}",health])=3'
+                  name: 'Dell PowerVault ME Series: Pool [{#NAME}]: Pool health is in unknown state'
+                  priority: INFO
+                  description: 'Pool [{#NAME}] health is in unknown state.'
+                  tags:
+                    - tag: scope
+                      value: notice
+          graph_prototypes:
+            - uuid: 83bfec4ed03e4510b339f8479abb8ecf
+              name: 'Pool [{#NAME}]: Space utilization'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.pools.space["{#NAME}",free]'
+                - sortorder: '1'
+                  color: F63100
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.pools.space["{#NAME}",total]'
+          master_item:
+            key: me.get.pools
+          lld_macro_paths:
+            - lld_macro: '{#NAME}'
+              path: '$.[''name'']'
+        - uuid: 208f1cdb0806461ab72b56be7536fd08
+          name: 'Ports discovery'
+          type: DEPENDENT
+          key: me.ports.discovery
+          delay: '0'
+          description: 'Discover ports.'
+          item_prototypes:
+            - uuid: e44eb7f7e51b4bc4b2d0791e5c50de99
+              name: 'Port [{#NAME}]: Get data'
+              type: DEPENDENT
+              key: 'me.get.ports["{#NAME}",,data]'
+              delay: '0'
+              history: '0'
+              value_type: TEXT
+              trends: '0'
+              description: 'The discovered port data.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''port''] == "{#NAME}")].first()'
+              master_item:
+                key: me.get.ports
+              tags:
+                - tag: component
+                  value: port
+                - tag: component
+                  value: raw
+                - tag: port
+                  value: '{#NAME}'
+            - uuid: b9d1a8edb0d54a4ebdbb9af1a6941666
+              name: 'Port [{#NAME}]: Health'
+              type: DEPENDENT
+              key: 'me.ports["{#NAME}",health]'
+              delay: '0'
+              description: 'Port health status.'
+              valuemap:
+                name: Health
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''health-numeric'']'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '4'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.ports["{#NAME}",,data]'
+              tags:
+                - tag: component
+                  value: health
+                - tag: component
+                  value: port
+                - tag: port
+                  value: '{#NAME}'
+              trigger_prototypes:
+                - uuid: f4daa09634b5407da2a7947514e78256
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.ports["{#NAME}",health])=1'
+                  name: 'Dell PowerVault ME Series: Port [{#NAME}]: Port health is in degraded state'
+                  priority: WARNING
+                  description: 'Port health is in degraded state.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: 1746a13b94874bb5957972289bfbe98a
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.ports["{#NAME}",health])=2'
+                  name: 'Dell PowerVault ME Series: Port [{#NAME}]: Port health is in fault state'
+                  priority: AVERAGE
+                  description: 'Port health is in fault state.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: 7539be50f05146adaa490f6d319a9199
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.ports["{#NAME}",health])=3'
+                  name: 'Dell PowerVault ME Series: Port [{#NAME}]: Port health is in unknown state'
+                  priority: INFO
+                  description: 'Port health is in unknown state.'
+                  tags:
+                    - tag: scope
+                      value: notice
+            - uuid: b63280d1350c43c9a69885e98a35c4cb
+              name: 'Port [{#NAME}]: Status'
+              type: DEPENDENT
+              key: 'me.ports["{#NAME}",status]'
+              delay: '0'
+              description: 'Port status.'
+              valuemap:
+                name: Status
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''status-numeric'']'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '4'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.ports["{#NAME}",,data]'
+              tags:
+                - tag: component
+                  value: health
+                - tag: component
+                  value: port
+                - tag: port
+                  value: '{#NAME}'
+              trigger_prototypes:
+                - uuid: 35c4b399b3d54f978a284b80f9a37519
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.ports["{#NAME}",status])=2'
+                  name: 'Dell PowerVault ME Series: Port [{#NAME}]: Port has error status'
+                  priority: AVERAGE
+                  description: 'Port has error status.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: 7554374ba105428585dccbbb0eec5785
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.ports["{#NAME}",status])=4'
+                  name: 'Dell PowerVault ME Series: Port [{#NAME}]: Port has unknown status'
+                  priority: INFO
+                  description: 'Port has unknown status.'
+                  tags:
+                    - tag: scope
+                      value: notice
+                - uuid: b5299e2b839d40e0aa14f50cdcec18dc
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.ports["{#NAME}",status])=1'
+                  name: 'Dell PowerVault ME Series: Port [{#NAME}]: Port has warning status'
+                  priority: WARNING
+                  description: 'Port has warning status.'
+                  tags:
+                    - tag: scope
+                      value: performance
+            - uuid: 4c5f459e959242709a85a3996afc41b6
+              name: 'Port [{#NAME}]: Type'
+              type: DEPENDENT
+              key: 'me.ports["{#NAME}",type]'
+              delay: '0'
+              description: 'Port type.'
+              valuemap:
+                name: 'Port type'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''port-type-numeric'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.ports["{#NAME}",,data]'
+              tags:
+                - tag: component
+                  value: port
+                - tag: port
+                  value: '{#NAME}'
+          master_item:
+            key: me.get.ports
+          lld_macro_paths:
+            - lld_macro: '{#NAME}'
+              path: '$.[''port'']'
+        - uuid: c8ebbcd7784a4c44970932c838a19517
+          name: 'Power supplies discovery'
+          type: DEPENDENT
+          key: me.power_supplies.discovery
+          delay: '0'
+          description: 'Discover power supplies.'
+          item_prototypes:
+            - uuid: bbfb0a80038640e982c0a1fad574342f
+              name: 'Power supply [{#DURABLE.ID}]: Get data'
+              type: DEPENDENT
+              key: 'me.get.power_supplies["{#DURABLE.ID}",data]'
+              delay: '0'
+              history: '0'
+              value_type: TEXT
+              trends: '0'
+              description: 'The discovered power supply data.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''durable-id''] == "{#DURABLE.ID}")].first()'
+              master_item:
+                key: me.get.power_supplies
+              tags:
+                - tag: component
+                  value: power-supply
+                - tag: component
+                  value: raw
+                - tag: power-supply
+                  value: '{#DURABLE.ID}'
+            - uuid: 190d65da002b452885103e7d6375e695
+              name: 'Power supply [{#DURABLE.ID}]: Health'
+              type: DEPENDENT
+              key: 'me.power_supplies["{#DURABLE.ID}",health]'
+              delay: '0'
+              description: 'Power supply health status.'
+              valuemap:
+                name: Health
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''health-numeric'']'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '4'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.power_supplies["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: health
+                - tag: component
+                  value: power-supply
+                - tag: power-supply
+                  value: '{#DURABLE.ID}'
+              trigger_prototypes:
+                - uuid: 97165e808f0f43c1911834bf1c347a66
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.power_supplies["{#DURABLE.ID}",health])=1'
+                  name: 'Dell PowerVault ME Series: Power supply [{#DURABLE.ID}]: Power supply health is in degraded state'
+                  priority: WARNING
+                  description: 'Power supply health is in degraded state.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: b1aea75b491d4512820fa769758b155b
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.power_supplies["{#DURABLE.ID}",health])=2'
+                  name: 'Dell PowerVault ME Series: Power supply [{#DURABLE.ID}]: Power supply health is in fault state'
+                  priority: AVERAGE
+                  description: 'Power supply health is in fault state.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: a5f7cba3f8814c1ab8f26dc114ca39d1
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.power_supplies["{#DURABLE.ID}",health])=3'
+                  name: 'Dell PowerVault ME Series: Power supply [{#DURABLE.ID}]: Power supply health is in unknown state'
+                  priority: INFO
+                  description: 'Power supply health is in unknown state.'
+                  tags:
+                    - tag: scope
+                      value: notice
+            - uuid: c808210c8c4044f3ba72056d5651a077
+              name: 'Power supply [{#DURABLE.ID}]: Part number'
+              type: DEPENDENT
+              key: 'me.power_supplies["{#DURABLE.ID}",part_number]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'Power supply part number.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''part-number'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.power_supplies["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: power-supply
+                - tag: power-supply
+                  value: '{#DURABLE.ID}'
+            - uuid: 72b6138570c74eddb46c4919b610b768
+              name: 'Power supply [{#DURABLE.ID}]: Serial number'
+              type: DEPENDENT
+              key: 'me.power_supplies["{#DURABLE.ID}",serial_number]'
+              delay: '0'
+              value_type: CHAR
+              trends: '0'
+              description: 'Power supply serial number.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''serial-number'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: 'me.get.power_supplies["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: power-supply
+                - tag: power-supply
+                  value: '{#DURABLE.ID}'
+            - uuid: 16cb0b53445945a3b6194c52d466e124
+              name: 'Power supply [{#DURABLE.ID}]: Status'
+              type: DEPENDENT
+              key: 'me.power_supplies["{#DURABLE.ID}",status]'
+              delay: '0'
+              description: 'Power supply status.'
+              valuemap:
+                name: Status
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''status-numeric'']'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '4'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.power_supplies["{#DURABLE.ID}",data]'
+              tags:
+                - tag: component
+                  value: health
+                - tag: component
+                  value: power-supply
+                - tag: power-supply
+                  value: '{#DURABLE.ID}'
+              trigger_prototypes:
+                - uuid: 0cc36fb5fab34f2a896eca036b867f1a
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.power_supplies["{#DURABLE.ID}",status])=2'
+                  name: 'Dell PowerVault ME Series: Power supply [{#DURABLE.ID}]: Power supply has error status'
+                  priority: AVERAGE
+                  description: 'Power supply has error status.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: d2a477808f2c48748388dac687ffdf0f
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.power_supplies["{#DURABLE.ID}",status])=4'
+                  name: 'Dell PowerVault ME Series: Power supply [{#DURABLE.ID}]: Power supply has unknown status'
+                  priority: INFO
+                  description: 'Power supply has unknown status.'
+                  tags:
+                    - tag: scope
+                      value: notice
+                - uuid: 924fddb0b75a474ab7acaeb8c53be7c5
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.power_supplies["{#DURABLE.ID}",status])=1'
+                  name: 'Dell PowerVault ME Series: Power supply [{#DURABLE.ID}]: Power supply has warning status'
+                  priority: WARNING
+                  description: 'Power supply has warning status.'
+                  tags:
+                    - tag: scope
+                      value: performance
+          master_item:
+            key: me.get.power_supplies
+          lld_macro_paths:
+            - lld_macro: '{#DURABLE.ID}'
+              path: '$.[''durable-id'']'
+        - uuid: 6b8ca3b0a21744cd9f52b5b5dc853792
+          name: 'Volumes discovery'
+          type: DEPENDENT
+          key: me.volumes.discovery
+          delay: '0'
+          description: 'Discover volumes.'
+          item_prototypes:
+            - uuid: 5fa578d6f3aa403fa768fdfb48cb31dc
+              name: 'Volume [{#NAME}]: Get statistics data'
+              type: DEPENDENT
+              key: 'me.get.volumes.statistics["{#NAME}",data]'
+              delay: '0'
+              history: '0'
+              value_type: TEXT
+              trends: '0'
+              description: 'The discovered volume statistics data.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[?(@[''volume-name''] == "{#NAME}")].first()'
+              master_item:
+                key: me.get.volumes.statistics
+              tags:
+                - tag: component
+                  value: raw
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: a5fd3ac4ad3842828b19448caa33623d
+              name: 'Volume [{#NAME}]: Get data'
+              type: DEPENDENT
+              key: 'me.get.volumes["{#NAME}",data]'
+              delay: '0'
+              history: '0'
+              value_type: TEXT
+              trends: '0'
+              description: 'The discovered volume data.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[?(@[''volume-name''] == "{#NAME}")].first()'
+              master_item:
+                key: me.get.volumes
+              tags:
+                - tag: component
+                  value: raw
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: 8f6ce666372a4dfaa705ac1a81226d91
+              name: 'Volume [{#NAME}]: Blocks allocated'
+              type: DEPENDENT
+              key: 'me.volumes.blocks["{#NAME}",allocated]'
+              delay: '0'
+              description: 'The amount of blocks currently allocated to the volume.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''allocated-size-numeric'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.volumes["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: 978b7fdd273f4a98a71a628886f1fe5c
+              name: 'Volume [{#NAME}]: Blocks size'
+              type: DEPENDENT
+              key: 'me.volumes.blocks["{#NAME}",size]'
+              delay: '0'
+              units: B
+              description: 'The size of a block, in bytes.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''blocksize'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.volumes["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: b41f59c86d334042947d5b783b7fce0d
+              name: 'Volume [{#NAME}]: Blocks total'
+              type: DEPENDENT
+              key: 'me.volumes.blocks["{#NAME}",total]'
+              delay: '0'
+              description: 'Total space in blocks.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''blocks'']'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.volumes["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: 28636d327bec4f5b967aa9c898a599cb
+              name: 'Volume [{#NAME}]: Cache: Read hits, rate'
+              type: DEPENDENT
+              key: 'me.volumes.cache.read.hits["{#NAME}",rate]'
+              delay: '0'
+              description: 'For the controller that owns the volume, the number of times the block to be read is found in cache per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''read-cache-hits'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.volumes.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: 4d44b8c644da42ddbdc78de2be2c826b
+              name: 'Volume [{#NAME}]: Cache: Read misses, rate'
+              type: DEPENDENT
+              key: 'me.volumes.cache.read.misses["{#NAME}",rate]'
+              delay: '0'
+              description: 'For the controller that owns the volume, the number of times the block to be read is not found in cache per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''read-cache-misses'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.volumes.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: a36eb05a47a64dfe8ade84fad4674310
+              name: 'Volume [{#NAME}]: Cache: Write hits, rate'
+              type: DEPENDENT
+              key: 'me.volumes.cache.write.hits["{#NAME}",rate]'
+              delay: '0'
+              description: 'For the controller that owns the volume, the number of times the block written to is found in cache per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''write-cache-hits'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.volumes.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: cfaa8198949d4098bf1d2242d505f562
+              name: 'Volume [{#NAME}]: Cache: Write misses, rate'
+              type: DEPENDENT
+              key: 'me.volumes.cache.write.misses["{#NAME}",rate]'
+              delay: '0'
+              description: 'For the controller that owns the volume, the number of times the block written to is not found in cache per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''write-cache-misses'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.volumes.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: c9b3cb5425fc4b3d92394ea56568713f
+              name: 'Volume [{#NAME}]: Data transfer rate: Reads'
+              type: DEPENDENT
+              key: 'me.volumes.data_transfer.reads["{#NAME}",rate]'
+              delay: '0'
+              value_type: FLOAT
+              units: Bps
+              description: 'The data read rate, in bytes per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''data-read-numeric'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.volumes.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: e364edbb33cf4f618e704b80c5f8dd12
+              name: 'Volume [{#NAME}]: Data transfer rate: Total'
+              type: DEPENDENT
+              key: 'me.volumes.data_transfer.total["{#NAME}",rate]'
+              delay: '0'
+              units: Bps
+              description: 'The data transfer rate, in bytes per second, calculated over the interval since these statistics were last requested or reset. This value will be zero if it has not been requested or reset since a controller restart.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''bytes-per-second-numeric'']'
+              master_item:
+                key: 'me.get.volumes.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: db0b0dbee80c441da1ff83f25c1b0e7c
+              name: 'Volume [{#NAME}]: Data transfer rate: Writes'
+              type: DEPENDENT
+              key: 'me.volumes.data_transfer.writes["{#NAME}",rate]'
+              delay: '0'
+              value_type: FLOAT
+              units: Bps
+              description: 'The data write rate, in bytes per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''data-written-numeric'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.volumes.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: dedacaf3e5ca4571a64b6219d74ba746
+              name: 'Volume [{#NAME}]: IOPS, read rate'
+              type: DEPENDENT
+              key: 'me.volumes.iops.read["{#NAME}",rate]'
+              delay: '0'
+              value_type: FLOAT
+              units: '!r/s'
+              description: 'Number of read operations per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''number-of-reads'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.volumes.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: 26e39da790f44f17ae88161cb9396995
+              name: 'Volume [{#NAME}]: IOPS, total rate'
+              type: DEPENDENT
+              key: 'me.volumes.iops.total["{#NAME}",rate]'
+              delay: '0'
+              units: '!iops'
+              description: 'Total input/output operations per second, calculated over the interval since these statistics were last requested or reset. This value will be zero if it has not been requested or reset since a controller restart.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''iops'']'
+              master_item:
+                key: 'me.get.volumes.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: 6391227594284b3c8f74f6c4b472bff9
+              name: 'Volume [{#NAME}]: IOPS, write rate'
+              type: DEPENDENT
+              key: 'me.volumes.iops.write["{#NAME}",rate]'
+              delay: '0'
+              value_type: FLOAT
+              units: '!w/s'
+              description: 'Number of write operations per second.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''number-of-writes'']'
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+              master_item:
+                key: 'me.get.volumes.statistics["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: 7e86b54c5d544605b8c5c4aa6593311d
+              name: 'Volume [{#NAME}]: Space allocated'
+              type: CALCULATED
+              key: 'me.volumes.space["{#NAME}",allocated]'
+              units: B
+              params: 'last(//me.volumes.blocks["{#NAME}",size])*last(//me.volumes.blocks["{#NAME}",allocated])'
+              description: 'The amount of space currently allocated to the volume.'
+              preprocessing:
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: de1aef9650814ee58e03983d63b17372
+              name: 'Volume [{#NAME}]: Space total'
+              type: CALCULATED
+              key: 'me.volumes.space["{#NAME}",total]'
+              units: B
+              params: 'last(//me.volumes.blocks["{#NAME}",size])*last(//me.volumes.blocks["{#NAME}",total])'
+              description: 'The capacity of the volume.'
+              preprocessing:
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              tags:
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+            - uuid: cc5633e3320146cf97d73435d2cbd9b6
+              name: 'Volume [{#NAME}]: Health'
+              type: DEPENDENT
+              key: 'me.volumes["{#DURABLE.ID}",health]'
+              delay: '0'
+              description: 'Volume health status.'
+              valuemap:
+                name: Health
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.[''health-numeric'']'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '4'
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: 'me.get.volumes["{#NAME}",data]'
+              tags:
+                - tag: component
+                  value: health
+                - tag: component
+                  value: volume
+                - tag: volume
+                  value: '{#NAME}'
+              trigger_prototypes:
+                - uuid: 803d6e05bd3d4d3aae38f6761b228e84
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.volumes["{#DURABLE.ID}",health])=1'
+                  name: 'Dell PowerVault ME Series: Volume [{#NAME}]: Volume health is in degraded state'
+                  priority: WARNING
+                  description: 'Volume health is in degraded state.'
+                  tags:
+                    - tag: scope
+                      value: performance
+                - uuid: 89c5920f65dd49caa2c48e78518e054b
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.volumes["{#DURABLE.ID}",health])=2'
+                  name: 'Dell PowerVault ME Series: Volume [{#NAME}]: Volume health is in fault state'
+                  priority: AVERAGE
+                  description: 'Volume health is in fault state.'
+                  tags:
+                    - tag: scope
+                      value: availability
+                - uuid: 46bbbae8dee34b2c8ab12d876f6a3f82
+                  expression: 'last(/Dell PowerVault ME Series by HTTP/me.volumes["{#DURABLE.ID}",health])=3'
+                  name: 'Dell PowerVault ME Series: Volume [{#NAME}]: Volume health is in unknown state'
+                  priority: INFO
+                  description: 'Volume health is in unknown state.'
+                  tags:
+                    - tag: scope
+                      value: notice
+          graph_prototypes:
+            - uuid: d5cd6cfea5c34893bbfc33d9df43b30e
+              name: 'Volume [{#NAME}]: Cache usage'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.volumes.cache.read.hits["{#NAME}",rate]'
+                - sortorder: '1'
+                  color: F63100
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.volumes.cache.read.misses["{#NAME}",rate]'
+                - sortorder: '2'
+                  color: 00611C
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.volumes.cache.write.hits["{#NAME}",rate]'
+                - sortorder: '3'
+                  color: F7941D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.volumes.cache.write.misses["{#NAME}",rate]'
+            - uuid: 81cd8c04246a426cb63afcea0be56761
+              name: 'Volume [{#NAME}]: Data transfer rate'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.volumes.data_transfer.reads["{#NAME}",rate]'
+                - sortorder: '1'
+                  color: F63100
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.volumes.data_transfer.writes["{#NAME}",rate]'
+            - uuid: e7b418168a2745a19ee0ee9879c1c228
+              name: 'Volume [{#NAME}]: Disk operations rate'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.volumes.iops.read["{#NAME}",rate]'
+                - sortorder: '1'
+                  color: F63100
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.volumes.iops.write["{#NAME}",rate]'
+            - uuid: 9f8665f8020d4a0b8a3712864743d5cc
+              name: 'Volume [{#NAME}]: Space utilization'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.volumes.space["{#NAME}",allocated]'
+                - sortorder: '1'
+                  color: F63100
+                  item:
+                    host: 'Dell PowerVault ME Series by HTTP'
+                    key: 'me.volumes.space["{#NAME}",total]'
+          master_item:
+            key: me.get.volumes
+          lld_macro_paths:
+            - lld_macro: '{#NAME}'
+              path: '$.[''volume-name'']'
+      tags:
+        - tag: class
+          value: storage
+        - tag: target
+          value: dell
+        - tag: target
+          value: powervault-me
+      macros:
+        - macro: '{$DELL.ME.API.HOST}'
+          value: '<SET API HOST>'
+          description: 'The hostname or IP address of controller A (primary).'
+        - macro: '{$DELL.ME.API.HOST.B}'
+          value: '<SET API HOST>'
+          description: 'The hostname or IP address of controller B (secondary). If only one controller is reachable, repeat the same value as {$DELL.ME.API.HOST}.'
+        - macro: '{$DELL.ME.API.PASSWORD}'
+          type: SECRET_TEXT
+          description: 'Specify password for API.'
+        - macro: '{$DELL.ME.API.PORT}'
+          value: '443'
+          description: 'Connection port for API.'
+        - macro: '{$DELL.ME.API.SCHEME}'
+          value: https
+          description: 'Connection scheme for API.'
+        - macro: '{$DELL.ME.API.USERNAME}'
+          value: zabbix
+          description: 'Specify user name for API.'
+        - macro: '{$DELL.ME.CONTROLLER.CPU.UTIL.CRIT}'
+          value: '90'
+          description: 'The critical threshold of the CPU utilization expressed in %.'
+        - macro: '{$DELL.ME.DATA.TIMEOUT}'
+          value: 30s
+          description: 'Response timeout for API.'
+        - macro: '{$DELL.ME.DISKS.GROUP.PUSED.MAX.CRIT}'
+          value: '90'
+          description: 'The critical threshold of the disk group space utilization in %.'
+        - macro: '{$DELL.ME.DISKS.GROUP.PUSED.MAX.WARN}'
+          value: '80'
+          description: 'The warning threshold of the disk group space utilization in %.'
+        - macro: '{$DELL.ME.POOL.PUSED.MAX.CRIT}'
+          value: '90'
+          description: 'The critical threshold of the pool space utilization in %.'
+        - macro: '{$DELL.ME.POOL.PUSED.MAX.WARN}'
+          value: '80'
+          description: 'The warning threshold of the pool space utilization in %.'
+      dashboards:
+        - uuid: c33259fdc092479f82dee6f7851e4a64
+          name: 'Storage overview'
+          auto_start: 'NO'
+          pages:
+            - name: Controllers
+              widgets:
+                - type: graphprototype
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Controller [{#CONTROLLER.ID}]: Cache: Write utilization'
+                    - type: STRING
+                      name: reference
+                      value: AAAAA
+                - type: graphprototype
+                  'y': '5'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Controller [{#CONTROLLER.ID}]: Cache usage'
+                    - type: STRING
+                      name: reference
+                      value: AAAAB
+                - type: graphprototype
+                  'y': '10'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Controller [{#CONTROLLER.ID}]: Controller CPU utilization'
+                    - type: STRING
+                      name: reference
+                      value: AAAAC
+                - type: graphprototype
+                  'y': '15'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Controller [{#CONTROLLER.ID}]: Data transfer rate'
+                    - type: STRING
+                      name: reference
+                      value: AAAAD
+                - type: graphprototype
+                  'y': '20'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Controller [{#CONTROLLER.ID}]: Disk operations rate'
+                    - type: STRING
+                      name: reference
+                      value: AAAAE
+            - name: 'Disk groups'
+              widgets:
+                - type: graphprototype
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Disk group [{#NAME}]: Average response time'
+                    - type: STRING
+                      name: reference
+                      value: AAAAF
+                - type: graphprototype
+                  'y': '5'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Disk group [{#NAME}]: Data transfer rate'
+                    - type: STRING
+                      name: reference
+                      value: AAAAG
+                - type: graphprototype
+                  'y': '10'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Disk group [{#NAME}]: Disk operations rate'
+                    - type: STRING
+                      name: reference
+                      value: AAAAH
+                - type: graphprototype
+                  'y': '15'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Disk group [{#NAME}]: Space utilization'
+                    - type: STRING
+                      name: reference
+                      value: AAAAI
+            - name: Fans
+              widgets:
+                - type: graphprototype
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Fan [{#DURABLE.ID}]: Speed'
+                    - type: STRING
+                      name: reference
+                      value: AAAAJ
+            - name: Pools
+              widgets:
+                - type: graphprototype
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Pool [{#NAME}]: Space utilization'
+                    - type: STRING
+                      name: reference
+                      value: AAAAK
+            - name: Volumes
+              widgets:
+                - type: graphprototype
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Volume [{#NAME}]: Cache usage'
+                    - type: STRING
+                      name: reference
+                      value: AAAAL
+                - type: graphprototype
+                  'y': '5'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Volume [{#NAME}]: Data transfer rate'
+                    - type: STRING
+                      name: reference
+                      value: AAAAM
+                - type: graphprototype
+                  'y': '10'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Volume [{#NAME}]: Disk operations rate'
+                    - type: STRING
+                      name: reference
+                      value: AAAAN
+                - type: graphprototype
+                  'y': '15'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: INTEGER
+                      name: columns
+                      value: '1'
+                    - type: GRAPH_PROTOTYPE
+                      name: graphid.0
+                      value:
+                        host: 'Dell PowerVault ME Series by HTTP'
+                        name: 'Volume [{#NAME}]: Space utilization'
+                    - type: STRING
+                      name: reference
+                      value: AAAAO
+      valuemaps:
+        - uuid: 0010dfaea8294afaa1bc93c3da9334c9
+          name: 'Controller status'
+          mappings:
+            - value: '0'
+              newvalue: Operational
+            - value: '1'
+              newvalue: Down
+            - value: '2'
+              newvalue: 'Not Installed'
+        - uuid: aca6b900019e4397add598830bcb3461
+          name: 'Disk group status'
+          mappings:
+            - value: '0'
+              newvalue: FTOL
+            - value: '1'
+              newvalue: FTDN
+            - value: '2'
+              newvalue: CRIT
+            - value: '3'
+              newvalue: OFFL
+            - value: '4'
+              newvalue: QTCR
+            - value: '5'
+              newvalue: QTOF
+            - value: '6'
+              newvalue: QTDN
+            - value: '7'
+              newvalue: STOP
+            - value: '8'
+              newvalue: MSNG
+            - value: '9'
+              newvalue: DMGD
+            - value: '11'
+              newvalue: QTDN
+            - value: '250'
+              newvalue: UP
+        - uuid: 27cbc1c19371447b931a8958d9303eee
+          name: 'Disk temperature status'
+          mappings:
+            - value: '1'
+              newvalue: OK
+            - value: '2'
+              newvalue: Critical
+            - value: '3'
+              newvalue: Warning
+            - value: '4'
+              newvalue: Unknown
+        - uuid: 61f2eb96023f409dab8a3060887a87d8
+          name: 'Disk type'
+          mappings:
+            - value: '4'
+              newvalue: SAS
+            - value: '8'
+              newvalue: 'SSD SAS'
+            - value: '11'
+              newvalue: 'SAS MDL'
+        - uuid: 20a08d92b90248af8cee5e47b185d574
+          name: 'Enclosure status'
+          mappings:
+            - value: '0'
+              newvalue: Unsupported
+            - value: '1'
+              newvalue: OK
+            - value: '2'
+              newvalue: Critical
+            - value: '3'
+              newvalue: Warning
+            - value: '4'
+              newvalue: Unrecoverable
+            - value: '5'
+              newvalue: 'Not installed'
+            - value: '6'
+              newvalue: Unknown
+            - value: '7'
+              newvalue: Unavailable
+        - uuid: 9b0a30474dec43f4b43524328eae0ead
+          name: 'Fan status'
+          mappings:
+            - value: '0'
+              newvalue: Up
+            - value: '1'
+              newvalue: Error
+            - value: '2'
+              newvalue: 'Off'
+            - value: '3'
+              newvalue: Missing
+        - uuid: 8e00a623d4604b6d98c9f0950b94bef6
+          name: 'FRU status'
+          mappings:
+            - value: '0'
+              newvalue: 'Invalid data'
+            - value: '1'
+              newvalue: Fault
+            - value: '2'
+              newvalue: Absent
+            - value: '3'
+              newvalue: 'Power off'
+            - value: '4'
+              newvalue: OK
+        - uuid: 6b7b5aae96c74363a579d778f6f0911c
+          name: Health
+          mappings:
+            - value: '0'
+              newvalue: OK
+            - value: '1'
+              newvalue: Degraded
+            - value: '2'
+              newvalue: Fault
+            - value: '3'
+              newvalue: Unknown
+            - value: '4'
+              newvalue: N/A
+        - uuid: 35d88a9e8e6c4593b8a8f7255b9b3da2
+          name: 'Port type'
+          mappings:
+            - value: '0'
+              newvalue: Unknown
+            - value: '6'
+              newvalue: FC
+            - value: '8'
+              newvalue: SAS
+            - value: '9'
+              newvalue: iSCSI
+        - uuid: 9ea86b4b98c74221bdb16716b51f495a
+          name: 'RAID type'
+          mappings:
+            - value: '0'
+              newvalue: RAID0
+            - value: '1'
+              newvalue: RAID1
+            - value: '2'
+              newvalue: MSA-DP+
+            - value: '5'
+              newvalue: RAID5
+            - value: '6'
+              newvalue: NRAID
+            - value: '10'
+              newvalue: RAID10
+            - value: '11'
+              newvalue: RAID6
+        - uuid: 64e3616e5ecf4caa8f2a6b08c389b82b
+          name: Status
+          mappings:
+            - value: '0'
+              newvalue: Up
+            - value: '1'
+              newvalue: Warning
+            - value: '2'
+              newvalue: Error
+            - value: '3'
+              newvalue: 'Not present'
+            - value: '4'
+              newvalue: Unknown
+            - value: '6'
+              newvalue: Disconnected
