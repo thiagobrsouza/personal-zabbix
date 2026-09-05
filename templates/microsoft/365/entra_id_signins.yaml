@@ -1,0 +1,681 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+    - uuid: 99a0814066dc4785b70f8e651d4d3ced
+      name: Templates/Applications
+  templates:
+    - uuid: 500dfb2b20844df985d81eb7c8238a83
+      template: 'Microsoft Entra ID Sign-ins by HTTP'
+      name: 'Microsoft Entra ID Sign-ins by HTTP'
+      description: |
+        Monitora tentativas de acesso (sign-ins) ao Microsoft Entra ID da organização via Microsoft Graph API,
+        classificando cada tentativa em: login bem-sucedido, tentativa bloqueada por Conditional Access
+        (ex.: bloqueio geográfico) e falha de logon (credencial/MFA inválidos, conta bloqueada, etc.).
+        Também descobre automaticamente (LLD) os países de origem diferentes do país "confiável" configurado,
+        permitindo alertar por país de origem.
+
+        Pré-requisitos:
+          1. Licenciamento: o endpoint de sign-in logs exige Microsoft Entra ID P1/P2 (ou equivalente) para
+             reter e consultar o histórico via API com granularidade de application permission. Em tenants
+             sem licença premium, o retorno pode vir vazio ou com histórico muito curto.
+          2. Registrar um aplicativo no Microsoft Entra ID (App registration) e gerar um client secret.
+          3. Conceder as permissões de aplicativo (Application permissions) no Microsoft Graph:
+             `AuditLog.Read.All` - obrigatória para ler os sign-in logs.
+             `Directory.Read.All` - recomendada, usada pelo Graph para resolver alguns campos do sign-in.
+          4. Conceder consentimento de administrador (admin consent) para as permissões acima.
+          5. Configurar os macros do template: `{$MS365.TENANT.ID}`, `{$MS365.APP.ID}`, `{$MS365.PASSWORD}`.
+          6. Ajustar `{$SIGNIN.HOME.COUNTRY}` se o país de origem legítimo não for `BR`.
+          7. Ajustar `{$SIGNIN.LOOKBACK.MINUTES}` e `{$SIGNIN.FAILED.THRESHOLD}` conforme necessário.
+
+        Observação: os sign-ins não geolocalizáveis (IP sem país resolvido) são agrupados no país "UNKNOWN"
+        e tratados como não confiáveis (fora do país configurado), para não mascarar tentativas suspeitas.
+      vendor:
+        name: Custom
+        version: '1.0'
+      groups:
+        - name: Templates/Applications
+      items:
+        - uuid: 2390691d57824bd3991101e89c601326
+          name: 'Sign-ins: Get data'
+          type: SCRIPT
+          key: signin.get
+          delay: 15m
+          history: 1d
+          trends: '0'
+          value_type: TEXT
+          params: |
+            const entra = {
+            	params: {},
+            	token: null,
+
+            	setParams: function (params) {
+            		['app_id', 'password', 'tenant_id', 'home_country', 'lookback_minutes', 'tz_offset_hours'].forEach(function (field) {
+            			if (typeof params !== 'object' || typeof params[field] === 'undefined' || params[field] === '') {
+            				throw 'Required param is not set: ' + field + '.';
+            			}
+            		});
+
+            		entra.params = params;
+            	},
+
+            	login: function () {
+            		const response = new HttpRequest(),
+            			login = new HttpRequest();
+
+            		if (typeof entra.params.http_proxy !== 'undefined' && entra.params.http_proxy !== '') {
+            			login.setProxy(entra.params.http_proxy);
+            			Zabbix.log(4, '[ Entra ID Sign-ins ] Using HTTP proxy: ' + entra.params.http_proxy);
+            		}
+
+            		login.addHeader('Content-Type: application/x-www-form-urlencoded');
+
+            		response = login.post(
+            			'https://login.microsoftonline.com/' + encodeURIComponent(entra.params.tenant_id) + '/oauth2/v2.0/token',
+            			'grant_type=client_credentials&scope=https://graph.microsoft.com/.default&client_id=' + encodeURIComponent(entra.params.app_id) + '&client_secret=' + encodeURIComponent(entra.params.password)
+            		);
+
+            		if (login.getStatus() < 200 || login.getStatus() >= 300) {
+            			throw 'Login failed with status code ' + login.getStatus() + ': ' + response;
+            		}
+
+            		try {
+            			response = JSON.parse(response);
+            		}
+            		catch (error) {
+            			throw 'Failed to parse login session response.';
+            		}
+
+            		if (!response.hasOwnProperty('access_token')) {
+            			throw 'Authentication response does not contain access token.';
+            		}
+
+            		entra.token = response['access_token'];
+            	},
+
+            	request: function (url) {
+            		const response = new HttpRequest(),
+            			request = new HttpRequest();
+
+            		if (typeof entra.params.http_proxy !== 'undefined' && entra.params.http_proxy !== '') {
+            			request.setProxy(entra.params.http_proxy);
+            		}
+
+            		if (!entra.token) {
+            			throw 'Request does not contain access token.';
+            		}
+
+            		request.addHeader('Content-Type: application/json');
+            		request.addHeader('Authorization: Bearer ' + entra.token);
+            		request.addHeader('ConsistencyLevel: eventual');
+
+            		Zabbix.log(4, '[ Entra ID Sign-ins ] Request url: ' + url);
+
+            		response = request.get(url);
+
+            		Zabbix.log(4, '[ Entra ID Sign-ins ] Received response with status code ' + request.getStatus());
+
+            		if (request.getStatus() < 200 || request.getStatus() >= 300) {
+            			throw 'Request failed with status code ' + request.getStatus() + ': ' + response;
+            		}
+
+            		try {
+            			return JSON.parse(response);
+            		}
+            		catch (error) {
+            			throw 'Failed to parse response received from API.';
+            		}
+            	},
+
+            	toLocalString: function (isoUtc, offsetHours) {
+            		if (!isoUtc) {
+            			return null;
+            		}
+
+            		function pad(n) { return (n < 10 ? '0' : '') + n; }
+
+            		var d = new Date(isoUtc);
+            		d.setUTCHours(d.getUTCHours() + offsetHours);
+
+            		var s = d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-' + pad(d.getUTCDate()) +
+            				' ' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes()) + ':' + pad(d.getUTCSeconds()),
+            			sign = offsetHours >= 0 ? '+' : '-',
+            			absOffset = Math.abs(offsetHours);
+
+            		return s + ' (UTC' + sign + absOffset + ')';
+            	},
+
+            	getSignIns: function () {
+            		const since = new Date(Date.now() - (parseInt(entra.params.lookback_minutes) * 60000)).toISOString(),
+            			homeCountry = String(entra.params.home_country).toUpperCase(),
+            			tzOffset = parseInt(entra.params.tz_offset_hours),
+            			maxPages = 15;
+
+            		var url = 'https://graph.microsoft.com/v1.0/auditLogs/signIns' +
+            				'?$filter=' + encodeURIComponent('createdDateTime ge ' + since) +
+            				'&$orderby=' + encodeURIComponent('createdDateTime desc') +
+            				'&$top=999',
+            			summary = { total: 0, success: 0, success_non_home: 0, blocked: 0, failed_auth: 0 },
+            			byCountry = {},
+            			events = [],
+            			maxEvents = 300,
+            			page = 0,
+            			data;
+
+            		while (url && page < maxPages) {
+            			data = entra.request(url);
+            			(data.value || []).forEach(function (record) {
+            				var country = (record.location && record.location.countryOrRegion) ? String(record.location.countryOrRegion).toUpperCase() : 'UNKNOWN',
+            					errorCode = (record.status && typeof record.status.errorCode !== 'undefined') ? record.status.errorCode : -1,
+            					caStatus = record.conditionalAccessStatus || 'notApplied',
+            					isHome = (country === homeCountry),
+            					user = record.userPrincipalName || record.userDisplayName || 'unknown',
+            					ip = record.ipAddress || 'unknown',
+            					category;
+
+            				summary.total++;
+
+            				if (errorCode === 0) {
+            					category = 'success';
+            					summary.success++;
+            					if (!isHome) {
+            						summary.success_non_home++;
+            					}
+            				}
+            				else if (caStatus === 'failure') {
+            					category = 'blocked';
+            					summary.blocked++;
+            				}
+            				else {
+            					category = 'failed_auth';
+            					summary.failed_auth++;
+            				}
+
+            				if (!isHome) {
+            					if (!byCountry.hasOwnProperty(country)) {
+            						byCountry[country] = { country: country, total: 0, success: 0, blocked: 0, failed_auth: 0 };
+            					}
+            					byCountry[country].total++;
+            					byCountry[country][category]++;
+            				}
+
+            				// Guarda o detalhe do evento apenas para o que é relevante para investigação:
+            				// bloqueios, falhas de logon e sucessos fora do país confiável.
+            				// Sucessos normais do país confiável não entram aqui (evita inflar o item).
+            				if ((category === 'blocked' || category === 'failed_auth' || (category === 'success' && !isHome)) && events.length < maxEvents) {
+            					events.push({
+            						time: record.createdDateTime || null,
+            						time_local: entra.toLocalString(record.createdDateTime, tzOffset),
+            						user: user,
+            						ip: ip,
+            						country: country,
+            						category: category
+            					});
+            				}
+            			});
+
+            			url = data['@odata.nextLink'] || null;
+            			page++;
+            		}
+
+            		return {
+            			summary: summary,
+            			by_country: Object.keys(byCountry).map(function (key) { return byCountry[key]; }),
+            			events: events
+            		};
+            	}
+            };
+
+            try {
+            	entra.setParams(JSON.parse(value));
+            	entra.login();
+            	const result = entra.getSignIns();
+            	result.error = null;
+            	return JSON.stringify(result);
+            }
+            catch (error) {
+            	error += (String(error).endsWith('.')) ? '' : '.';
+            	Zabbix.log(3, '[ Entra ID Sign-ins ] ERROR: ' + error);
+            	return JSON.stringify({
+            		summary: { total: 0, success: 0, success_non_home: 0, blocked: 0, failed_auth: 0 },
+            		by_country: [],
+            		events: [],
+            		error: String(error)
+            	});
+            }
+          description: |
+            Item mestre: autentica no Microsoft Graph (client credentials) e consulta
+            /auditLogs/signIns filtrando pela janela de tempo definida em {$SIGNIN.LOOKBACK.MINUTES}.
+            Classifica cada tentativa em success / blocked (Conditional Access) / failed_auth e
+            agrega por país (exceto o país configurado em {$SIGNIN.HOME.COUNTRY}).
+            Também guarda o detalhe (conta, IP, país e horário) de cada tentativa bloqueada,
+            falha de logon ou sucesso fora do país confiável (limitado a 300 eventos por coleta).
+            https://learn.microsoft.com/en-us/graph/api/resources/signin
+          timeout: '{$MS365.API.TIMEOUT}'
+          parameters:
+            - name: app_id
+              value: '{$MS365.APP.ID}'
+            - name: home_country
+              value: '{$SIGNIN.HOME.COUNTRY}'
+            - name: http_proxy
+              value: '{$MS365.HTTP.PROXY}'
+            - name: lookback_minutes
+              value: '{$SIGNIN.LOOKBACK.MINUTES}'
+            - name: password
+              value: '{$MS365.PASSWORD}'
+            - name: tenant_id
+              value: '{$MS365.TENANT.ID}'
+            - name: tz_offset_hours
+              value: '{$SIGNIN.TIMEZONE.OFFSET}'
+          tags:
+            - tag: component
+              value: raw
+            - tag: component
+              value: signin
+        - uuid: 5a41a2efb9c448639ec0716394e2ee80
+          name: 'Sign-ins: Collector error'
+          type: DEPENDENT
+          key: signin.collector.error
+          delay: '0'
+          history: 7d
+          trends: '0'
+          value_type: TEXT
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var data = JSON.parse(value);
+                  return data.error ? String(data.error) : '';
+          master_item:
+            key: signin.get
+          tags:
+            - tag: component
+              value: signin
+        - uuid: a97cc8302fcb4ecca15e65052ebe0fcb
+          name: 'Sign-ins: Total attempts'
+          type: DEPENDENT
+          key: signin.total
+          delay: '0'
+          value_type: UNSIGNED
+          trends: '0'
+          description: 'Total de tentativas de sign-in (todas as origens) na janela de coleta.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.summary.total
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+          master_item:
+            key: signin.get
+          tags:
+            - tag: component
+              value: signin
+        - uuid: 516fdb23170140419d995e274324ad3c
+          name: 'Sign-ins: Successful logins'
+          type: DEPENDENT
+          key: signin.success
+          delay: '0'
+          value_type: UNSIGNED
+          trends: '0'
+          description: 'Login realizado com sucesso (qualquer origem).'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.summary.success
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+          master_item:
+            key: signin.get
+          tags:
+            - tag: component
+              value: signin
+        - uuid: 643fcdcfc6d84b2d872914410d94a2ee
+          name: 'Sign-ins: Successful logins from outside {$SIGNIN.HOME.COUNTRY}'
+          type: DEPENDENT
+          key: signin.success.non_home
+          delay: '0'
+          value_type: UNSIGNED
+          trends: '0'
+          description: 'Login bem-sucedido originado de um país diferente do configurado em {$SIGNIN.HOME.COUNTRY}. Se o bloqueio geográfico estiver ativo, este valor deveria ser sempre 0.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.summary.success_non_home
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+          master_item:
+            key: signin.get
+          tags:
+            - tag: component
+              value: signin
+        - uuid: 3faf51cfc4d64a98bb65bca8710a0029
+          name: 'Sign-ins: Blocked attempts (Conditional Access)'
+          type: DEPENDENT
+          key: signin.blocked
+          delay: '0'
+          value_type: UNSIGNED
+          trends: '0'
+          description: 'Tentativas de login bloqueadas pela política de Conditional Access (ex.: bloqueio por localização).'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.summary.blocked
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+          master_item:
+            key: signin.get
+          tags:
+            - tag: component
+              value: signin
+        - uuid: 62f981dd06154d3e9414237e166dcf74
+          name: 'Sign-ins: Failed logons'
+          type: DEPENDENT
+          key: signin.failed_auth
+          delay: '0'
+          value_type: UNSIGNED
+          trends: '0'
+          description: 'Falhas de logon não relacionadas a Conditional Access (senha/MFA incorretos, conta bloqueada, etc.).'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.summary.failed_auth
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+          master_item:
+            key: signin.get
+          tags:
+            - tag: component
+              value: signin
+        - uuid: c59426d2770445cda840c2e7a215f14b
+          name: 'Sign-ins: Blocked attempts detail'
+          type: DEPENDENT
+          key: signin.events.blocked
+          delay: '0'
+          history: 7d
+          trends: '0'
+          value_type: TEXT
+          description: |
+            Lista (JSON) das tentativas bloqueadas por Conditional Access na janela de coleta, com conta
+            (userPrincipalName), IP de origem, país e horário de cada tentativa. Cada evento traz "time"
+            (createdDateTime original, em UTC) e "time_local" (já ajustado por {$SIGNIN.TIMEZONE.OFFSET}).
+            Limitado a 300 eventos por coleta. Para ver ocorrências de coletas anteriores, consulte o
+            histórico deste item (Monitoring > Latest data > Histórico).
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.events[?(@.category == 'blocked')]
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '[]'
+          master_item:
+            key: signin.get
+          tags:
+            - tag: component
+              value: signin
+        - uuid: 883006709c184d4e96ea893ab262c426
+          name: 'Sign-ins: Failed logon detail'
+          type: DEPENDENT
+          key: signin.events.failed_auth
+          delay: '0'
+          history: 7d
+          trends: '0'
+          value_type: TEXT
+          description: |
+            Lista (JSON) das falhas de logon (não relacionadas a Conditional Access) na janela de coleta,
+            com conta, IP de origem, país e horário de cada tentativa ("time" em UTC, "time_local" já
+            ajustado por {$SIGNIN.TIMEZONE.OFFSET}). Limitado a 300 eventos por coleta.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.events[?(@.category == 'failed_auth')]
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '[]'
+          master_item:
+            key: signin.get
+          tags:
+            - tag: component
+              value: signin
+        - uuid: f6995ff7cc4741a0b5b74f4fa421115d
+          name: 'Sign-ins: Successful logins detail (outside {$SIGNIN.HOME.COUNTRY})'
+          type: DEPENDENT
+          key: signin.events.success_non_home
+          delay: '0'
+          history: 7d
+          trends: '0'
+          value_type: TEXT
+          description: |
+            Lista (JSON) dos logins bem-sucedidos originados de fora do país configurado em
+            {$SIGNIN.HOME.COUNTRY}, com conta, IP de origem, país e horário de cada tentativa
+            ("time" em UTC, "time_local" já ajustado por {$SIGNIN.TIMEZONE.OFFSET}).
+            Limitado a 300 eventos por coleta.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.events[?(@.category == 'success')]
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '[]'
+          master_item:
+            key: signin.get
+          tags:
+            - tag: component
+              value: signin
+      discovery_rules:
+        - uuid: 015b7a69853440d9b27275a0e0e71e1c
+          name: 'Sign-ins: Country discovery (non {$SIGNIN.HOME.COUNTRY})'
+          type: DEPENDENT
+          key: signin.country.discovery
+          delay: '0'
+          description: 'Descobre os países de origem (diferentes de {$SIGNIN.HOME.COUNTRY}) observados nas tentativas de sign-in na janela de coleta.'
+          item_prototypes:
+            - uuid: 4c478a3536f5438eb5b429507ed444ce
+              name: 'Sign-ins: Total attempts from {#COUNTRY}'
+              type: DEPENDENT
+              key: 'signin.country.total[{#COUNTRY}]'
+              delay: '0'
+              value_type: UNSIGNED
+              trends: '0'
+              description: 'Total de tentativas de sign-in originadas de {#COUNTRY}.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.by_country[?(@.country == '{#COUNTRY}')].total.first()
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: signin.get
+              tags:
+                - tag: component
+                  value: signin
+                - tag: country
+                  value: '{#COUNTRY}'
+            - uuid: 8cf91747e564443b8e9f4bc6fa96e652
+              name: 'Sign-ins: Successful logins from {#COUNTRY}'
+              type: DEPENDENT
+              key: 'signin.country.success[{#COUNTRY}]'
+              delay: '0'
+              value_type: UNSIGNED
+              trends: '0'
+              description: 'Logins concluídos com sucesso a partir de {#COUNTRY}.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.by_country[?(@.country == '{#COUNTRY}')].success.first()
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: signin.get
+              tags:
+                - tag: component
+                  value: signin
+                - tag: country
+                  value: '{#COUNTRY}'
+              trigger_prototypes:
+                - uuid: 1b93b1b2b6e44912bc3fa62ef010dc94
+                  expression: 'last(/Microsoft Entra ID Sign-ins by HTTP/signin.country.success[{#COUNTRY}])>0'
+                  name: 'Entra ID: login bem-sucedido a partir de {#COUNTRY} (fora de {$SIGNIN.HOME.COUNTRY})'
+                  priority: HIGH
+                  description: 'Login concluído com sucesso originado de {#COUNTRY}. Verifique se está de acordo com a política de Conditional Access esperada.'
+                  manual_close: 'YES'
+                  tags:
+                    - tag: scope
+                      value: security
+                    - tag: country
+                      value: '{#COUNTRY}'
+            - uuid: 1d0643b6fa994045bdf339cc7afb1ddd
+              name: 'Sign-ins: Blocked attempts (Conditional Access) from {#COUNTRY}'
+              type: DEPENDENT
+              key: 'signin.country.blocked[{#COUNTRY}]'
+              delay: '0'
+              value_type: UNSIGNED
+              trends: '0'
+              description: 'Tentativas de sign-in bloqueadas pelo Conditional Access, originadas de {#COUNTRY}.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.by_country[?(@.country == '{#COUNTRY}')].blocked.first()
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: signin.get
+              tags:
+                - tag: component
+                  value: signin
+                - tag: country
+                  value: '{#COUNTRY}'
+              trigger_prototypes:
+                - uuid: 3aabb75942304d5a83d92a781f31636a
+                  expression: 'last(/Microsoft Entra ID Sign-ins by HTTP/signin.country.blocked[{#COUNTRY}])>0'
+                  name: 'Entra ID: tentativas bloqueadas (Conditional Access) a partir de {#COUNTRY}'
+                  priority: WARNING
+                  description: 'Tentativas de acesso originadas de {#COUNTRY} foram bloqueadas pela política de Conditional Access na janela de coleta.'
+                  manual_close: 'YES'
+                  tags:
+                    - tag: scope
+                      value: security
+                    - tag: country
+                      value: '{#COUNTRY}'
+            - uuid: 6a289c2bd7d342d5bae44fca46ce9230
+              name: 'Sign-ins: Failed logons from {#COUNTRY}'
+              type: DEPENDENT
+              key: 'signin.country.failed_auth[{#COUNTRY}]'
+              delay: '0'
+              value_type: UNSIGNED
+              trends: '0'
+              description: 'Falhas de logon (não relacionadas a Conditional Access) originadas de {#COUNTRY}.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.by_country[?(@.country == '{#COUNTRY}')].failed_auth.first()
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: signin.get
+              tags:
+                - tag: component
+                  value: signin
+                - tag: country
+                  value: '{#COUNTRY}'
+              trigger_prototypes:
+                - uuid: 93b488f4c2764476b88b305a0e94af7e
+                  expression: 'last(/Microsoft Entra ID Sign-ins by HTTP/signin.country.failed_auth[{#COUNTRY}])>{$SIGNIN.FAILED.THRESHOLD}'
+                  name: 'Entra ID: alto volume de falhas de logon a partir de {#COUNTRY}'
+                  priority: AVERAGE
+                  description: 'Número de falhas de autenticação originadas de {#COUNTRY} acima do limite configurado em {$SIGNIN.FAILED.THRESHOLD}.'
+                  manual_close: 'YES'
+                  tags:
+                    - tag: scope
+                      value: security
+                    - tag: country
+                      value: '{#COUNTRY}'
+          master_item:
+            key: signin.get
+          lld_macro_paths:
+            - lld_macro: '{#COUNTRY}'
+              path: $.country
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.by_country
+      tags:
+        - tag: class
+          value: application
+        - tag: target
+          value: entra-id
+      macros:
+        - macro: '{$MS365.API.TIMEOUT}'
+          value: 15s
+          description: 'Timeout de resposta da API.'
+        - macro: '{$MS365.APP.ID}'
+          description: 'Application (client) ID do app registrado no Microsoft Entra ID.'
+        - macro: '{$MS365.HTTP.PROXY}'
+          description: 'Proxy HTTP a ser usado. Se vazio, nenhum proxy é utilizado.'
+        - macro: '{$MS365.PASSWORD}'
+          type: SECRET_TEXT
+          description: 'Client secret do aplicativo registrado no Microsoft Entra ID.'
+        - macro: '{$MS365.TENANT.ID}'
+          description: 'Tenant ID (Directory ID) do Microsoft Entra ID.'
+        - macro: '{$SIGNIN.FAILED.THRESHOLD}'
+          value: '20'
+          description: 'Quantidade de falhas de logon na janela de coleta a partir da qual um alerta de possível força bruta é disparado.'
+        - macro: '{$SIGNIN.HOME.COUNTRY}'
+          value: BR
+          description: 'Código de país (ISO 3166-1 alpha-2) considerado de origem confiável. Sign-ins de outros países alimentam o detalhamento por país e os alertas correspondentes. IPs sem país resolvido são tratados como "UNKNOWN" (não confiável).'
+        - macro: '{$SIGNIN.LOOKBACK.MINUTES}'
+          value: '20'
+          description: 'Janela de tempo (em minutos) consultada a cada coleta. Recomenda-se um valor levemente maior que o intervalo de coleta do item signin.get, para evitar lacunas por atraso de replicação do Microsoft Graph.'
+        - macro: '{$SIGNIN.TIMEZONE.OFFSET}'
+          value: '-3'
+          description: 'Diferença em horas em relação ao UTC, usada apenas para exibir o campo "time_local" nos itens de detalhe de eventos (signin.events.*). O Microsoft Graph sempre retorna os horários em UTC; isso não afeta a consulta à API, só a exibição. Padrão -3 (horário de Brasília, sem horário de verão desde 2019).'
+  triggers:
+    - uuid: cc9e45f31f534efb97a27f6c24a5fa60
+      expression: 'length(last(/Microsoft Entra ID Sign-ins by HTTP/signin.collector.error))>0'
+      name: 'Entra ID: falha ao coletar dados de sign-in via Microsoft Graph'
+      opdata: '{ITEM.LASTVALUE1}'
+      priority: AVERAGE
+      description: 'O item script não conseguiu autenticar ou consultar a API do Microsoft Graph. Verifique client secret, permissões/consentimento e licenciamento (Entra ID P1/P2).'
+      manual_close: 'YES'
+      tags:
+        - tag: scope
+          value: availability
+    - uuid: 8eaa5fe54af546e18c9032c81bb74fd0
+      expression: 'last(/Microsoft Entra ID Sign-ins by HTTP/signin.success.non_home)>0'
+      name: 'Entra ID: login bem-sucedido fora de {$SIGNIN.HOME.COUNTRY} detectado'
+      opdata: '{ITEM.LASTVALUE1}'
+      priority: HIGH
+      description: 'Um login foi concluído com sucesso a partir de um país diferente do configurado como confiável. Se o bloqueio geográfico já estiver em enforcement, isso indica falha na política de Conditional Access.'
+      manual_close: 'YES'
+      tags:
+        - tag: scope
+          value: security
+    - uuid: a117479ad56f41cca5113e75a454c299
+      expression: 'last(/Microsoft Entra ID Sign-ins by HTTP/signin.blocked)>0'
+      name: 'Entra ID: tentativas de login bloqueadas por Conditional Access'
+      opdata: '{ITEM.LASTVALUE1}'
+      priority: WARNING
+      description: 'Foram registradas tentativas de sign-in bloqueadas pela política de Conditional Access (ex.: bloqueio geográfico) na janela de coleta. Consulte o detalhamento por país para identificar a origem.'
+      manual_close: 'YES'
+      tags:
+        - tag: scope
+          value: security
+    - uuid: 103cb0b8203e4c89b5b51cfc42eadec5
+      expression: 'last(/Microsoft Entra ID Sign-ins by HTTP/signin.failed_auth)>{$SIGNIN.FAILED.THRESHOLD}'
+      name: 'Entra ID: alto volume de falhas de logon (possível força bruta)'
+      opdata: '{ITEM.LASTVALUE1}'
+      priority: AVERAGE
+      description: 'Número de falhas de autenticação (senha/MFA) na janela de coleta acima do limite configurado em {$SIGNIN.FAILED.THRESHOLD}.'
+      manual_close: 'YES'
+      tags:
+        - tag: scope
+          value: security
+    - uuid: 883006709c184d4e96ea893ab262c427
+      expression: 'nodata(/Microsoft Entra ID Sign-ins by HTTP/signin.get,1h)=1'
+      name: 'Entra ID: sem dados de sign-in recebidos há mais de 1 hora'
+      priority: AVERAGE
+      description: |
+        O item mestre (signin.get) não recebeu nenhum valor novo há mais de 1 hora. Isso é diferente do
+        trigger de "falha ao coletar" acima: aquele captura erros tratados dentro do script (ex.: credencial
+        inválida). Este aqui pega falhas mais graves, em que o próprio item para de rodar por completo —
+        por exemplo, bloqueio de rede de saída no servidor/proxy Zabbix, item marcado como não suportado,
+        ou o host/template desabilitado. Verifique o status do item em Data collection > Hosts > Items.
+      manual_close: 'YES'
+      tags:
+        - tag: scope
+          value: availability
