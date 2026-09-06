@@ -170,6 +170,7 @@ zabbix_export:
             					isHome = (country === homeCountry),
             					user = record.userPrincipalName || record.userDisplayName || 'unknown',
             					ip = record.ipAddress || 'unknown',
+            					reason = (record.status && (record.status.failureReason || record.status.additionalDetails)) || null,
             					category;
 
             				summary.total++;
@@ -208,7 +209,8 @@ zabbix_export:
             						user: user,
             						ip: ip,
             						country: country,
-            						category: category
+            						category: category,
+            						reason: reason
             					});
             				}
             			});
@@ -396,7 +398,8 @@ zabbix_export:
           description: |
             Lista (JSON) das tentativas bloqueadas por Conditional Access na janela de coleta, com conta
             (userPrincipalName), IP de origem, país e horário de cada tentativa. Cada evento traz "time"
-            (createdDateTime original, em UTC) e "time_local" (já ajustado por {$SIGNIN.TIMEZONE.OFFSET}).
+            (createdDateTime original, em UTC), "time_local" (já ajustado por {$SIGNIN.TIMEZONE.OFFSET})
+            e "reason" (motivo detalhado retornado pela Microsoft, ex.: bloqueio de política específica).
             Limitado a 300 eventos por coleta. Para ver ocorrências de coletas anteriores, consulte o
             histórico deste item (Monitoring > Latest data > Histórico).
           preprocessing:
@@ -421,7 +424,9 @@ zabbix_export:
           description: |
             Lista (JSON) das falhas de logon (não relacionadas a Conditional Access) na janela de coleta,
             com conta, IP de origem, país e horário de cada tentativa ("time" em UTC, "time_local" já
-            ajustado por {$SIGNIN.TIMEZONE.OFFSET}). Limitado a 300 eventos por coleta.
+            ajustado por {$SIGNIN.TIMEZONE.OFFSET}). O campo "reason" traz o motivo detalhado da falha
+            retornado pela Microsoft (ex.: "Invalid username or password"). Limitado a 300 eventos por
+            coleta.
           preprocessing:
             - type: JSONPATH
               parameters:
@@ -444,8 +449,9 @@ zabbix_export:
           description: |
             Lista (JSON) dos logins bem-sucedidos originados de fora do país configurado em
             {$SIGNIN.HOME.COUNTRY}, com conta, IP de origem, país e horário de cada tentativa
-            ("time" em UTC, "time_local" já ajustado por {$SIGNIN.TIMEZONE.OFFSET}).
-            Limitado a 300 eventos por coleta.
+            ("time" em UTC, "time_local" já ajustado por {$SIGNIN.TIMEZONE.OFFSET}). O campo "reason"
+            costuma vir com um texto genérico (ex.: "Other.") em sucessos — é mantido apenas para
+            manter o mesmo formato dos outros dois itens de detalhe. Limitado a 300 eventos por coleta.
           preprocessing:
             - type: JSONPATH
               parameters:
