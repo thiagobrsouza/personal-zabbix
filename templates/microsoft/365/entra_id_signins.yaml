@@ -55,6 +55,10 @@ zabbix_export:
             			}
             		});
 
+            		if (typeof params !== 'object' || typeof params.allowed_domains === 'undefined') {
+            			throw 'Required param is not set: allowed_domains.';
+            		}
+
             		entra.params = params;
             	},
 
@@ -148,6 +152,10 @@ zabbix_export:
             		const since = new Date(Date.now() - (parseInt(entra.params.lookback_minutes) * 60000)).toISOString(),
             			homeCountry = String(entra.params.home_country).toUpperCase(),
             			tzOffset = parseInt(entra.params.tz_offset_hours),
+            			allowedDomains = String(entra.params.allowed_domains)
+            				.split(',')
+            				.map(function (d) { return '@' + d.trim().toLowerCase().replace(/^@/, ''); })
+            				.filter(function (d) { return d !== '@'; }),
             			maxPages = 15;
 
             		var url = 'https://graph.microsoft.com/v1.0/auditLogs/signIns' +
@@ -164,11 +172,20 @@ zabbix_export:
             		while (url && page < maxPages) {
             			data = entra.request(url);
             			(data.value || []).forEach(function (record) {
+            				var user = record.userPrincipalName || record.userDisplayName || 'unknown',
+            					isAllowedDomain = allowedDomains.length === 0 || allowedDomains.some(function (d) { return user.toLowerCase().endsWith(d); });
+
+            				// Ignora contas fora dos domínios configurados (ex.: contatos externos sincronizados
+            				// como usuário no tenant, convidados de outras organizações). Não entra em nenhuma
+            				// contagem, país ou lista de eventos.
+            				if (!isAllowedDomain) {
+            					return;
+            				}
+
             				var country = (record.location && record.location.countryOrRegion) ? String(record.location.countryOrRegion).toUpperCase() : 'UNKNOWN',
             					errorCode = (record.status && typeof record.status.errorCode !== 'undefined') ? record.status.errorCode : -1,
             					caStatus = record.conditionalAccessStatus || 'notApplied',
             					isHome = (country === homeCountry),
-            					user = record.userPrincipalName || record.userDisplayName || 'unknown',
             					ip = record.ipAddress || 'unknown',
             					reason = (record.status && (record.status.failureReason || record.status.additionalDetails)) || null,
             					category;
@@ -249,11 +266,15 @@ zabbix_export:
             /auditLogs/signIns filtrando pela janela de tempo definida em {$SIGNIN.LOOKBACK.MINUTES}.
             Classifica cada tentativa em success / blocked (Conditional Access) / failed_auth e
             agrega por país (exceto o país configurado em {$SIGNIN.HOME.COUNTRY}).
+            Ignora completamente contas fora dos domínios configurados em {$SIGNIN.ALLOWED.DOMAINS}
+            (ex.: contatos externos sincronizados como usuário no tenant).
             Também guarda o detalhe (conta, IP, país e horário) de cada tentativa bloqueada,
             falha de logon ou sucesso fora do país confiável (limitado a 300 eventos por coleta).
             https://learn.microsoft.com/en-us/graph/api/resources/signin
           timeout: '{$MS365.API.TIMEOUT}'
           parameters:
+            - name: allowed_domains
+              value: '{$SIGNIN.ALLOWED.DOMAINS}'
             - name: app_id
               value: '{$MS365.APP.ID}'
             - name: home_country
@@ -618,6 +639,9 @@ zabbix_export:
           description: 'Client secret do aplicativo registrado no Microsoft Entra ID.'
         - macro: '{$MS365.TENANT.ID}'
           description: 'Tenant ID (Directory ID) do Microsoft Entra ID.'
+        - macro: '{$SIGNIN.ALLOWED.DOMAINS}'
+          value: arit.com.br
+          description: 'Domínios de e-mail (userPrincipalName) considerados parte da organização, separados por vírgula (ex.: "arit.com.br,outroarit.com"). Sign-ins de contas fora desses domínios são ignorados completamente — não entram em nenhuma contagem, país ou lista de eventos. Útil para filtrar contatos externos sincronizados como usuário no tenant. Deixe vazio para não filtrar por domínio.'
         - macro: '{$SIGNIN.FAILED.THRESHOLD}'
           value: '20'
           description: 'Quantidade de falhas de logon na janela de coleta a partir da qual um alerta de possível força bruta é disparado.'

@@ -29,7 +29,7 @@ origem diferentes do país configurado como confiável, com contadores e alertas
    - `{$MS365.APP.ID}`
    - `{$MS365.PASSWORD}` (secret text — nunca é exportado em texto plano)
 4. Ajuste conforme necessário: `{$SIGNIN.HOME.COUNTRY}`, `{$SIGNIN.LOOKBACK.MINUTES}`,
-   `{$SIGNIN.FAILED.THRESHOLD}`, `{$SIGNIN.TIMEZONE.OFFSET}`.
+   `{$SIGNIN.FAILED.THRESHOLD}`, `{$SIGNIN.TIMEZONE.OFFSET}`, `{$SIGNIN.ALLOWED.DOMAINS}`.
 5. Confira em *Monitoring > Latest data*: o item `signin.get` deve retornar um JSON preenchido e
    `signin.collector.error` deve estar vazio.
 
