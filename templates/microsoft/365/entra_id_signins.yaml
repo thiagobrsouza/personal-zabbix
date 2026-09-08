@@ -640,8 +640,8 @@ zabbix_export:
         - macro: '{$MS365.TENANT.ID}'
           description: 'Tenant ID (Directory ID) do Microsoft Entra ID.'
         - macro: '{$SIGNIN.ALLOWED.DOMAINS}'
-          value: arit.com.br
-          description: 'Domínios de e-mail (userPrincipalName) considerados parte da organização, separados por vírgula (ex.: "arit.com.br,outroarit.com"). Sign-ins de contas fora desses domínios são ignorados completamente — não entram em nenhuma contagem, país ou lista de eventos. Útil para filtrar contatos externos sincronizados como usuário no tenant. Deixe vazio para não filtrar por domínio.'
+          value: abc.com.br
+          description: 'Domínios de e-mail (userPrincipalName) considerados parte da organização, separados por vírgula (ex.: "abc.com.br,outroabc.com"). Sign-ins de contas fora desses domínios são ignorados completamente — não entram em nenhuma contagem, país ou lista de eventos. Útil para filtrar contatos externos sincronizados como usuário no tenant. Deixe vazio para não filtrar por domínio.'
         - macro: '{$SIGNIN.FAILED.THRESHOLD}'
           value: '20'
           description: 'Quantidade de falhas de logon na janela de coleta a partir da qual um alerta de possível força bruta é disparado.'
