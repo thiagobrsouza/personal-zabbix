@@ -48,6 +48,12 @@ zabbix_export:
             	params: {},
             	token: null,
 
+            	endsWith: function (str, suffix) {
+            		str = String(str);
+            		suffix = String(suffix);
+            		return str.length >= suffix.length && str.substring(str.length - suffix.length) === suffix;
+            	},
+
             	setParams: function (params) {
             		['app_id', 'password', 'tenant_id', 'home_country', 'lookback_minutes', 'tz_offset_hours'].forEach(function (field) {
             			if (typeof params !== 'object' || typeof params[field] === 'undefined' || params[field] === '') {
@@ -164,6 +170,7 @@ zabbix_export:
             				'&$top=999',
             			summary = { total: 0, success: 0, success_non_home: 0, blocked: 0, failed_auth: 0 },
             			byCountry = {},
+            			failedByUser = {},
             			events = [],
             			maxEvents = 300,
             			page = 0,
@@ -173,7 +180,7 @@ zabbix_export:
             			data = entra.request(url);
             			(data.value || []).forEach(function (record) {
             				var user = record.userPrincipalName || record.userDisplayName || 'unknown',
-            					isAllowedDomain = allowedDomains.length === 0 || allowedDomains.some(function (d) { return user.toLowerCase().endsWith(d); });
+            					isAllowedDomain = allowedDomains.length === 0 || allowedDomains.some(function (d) { return entra.endsWith(user.toLowerCase(), d); });
 
             				// Ignora contas fora dos domínios configurados (ex.: contatos externos sincronizados
             				// como usuário no tenant, convidados de outras organizações). Não entra em nenhuma
@@ -216,6 +223,15 @@ zabbix_export:
             					byCountry[country][category]++;
             				}
 
+            				// Conta falhas de logon por usuário, independente do país (inclusive o país
+            				// confiável) — usado para detectar possível força bruta contra uma conta específica.
+            				if (category === 'failed_auth') {
+            					if (!failedByUser.hasOwnProperty(user)) {
+            						failedByUser[user] = 0;
+            					}
+            					failedByUser[user]++;
+            				}
+
             				// Guarda o detalhe do evento apenas para o que é relevante para investigação:
             				// bloqueios, falhas de logon e sucessos fora do país confiável.
             				// Sucessos normais do país confiável não entram aqui (evita inflar o item).
@@ -239,6 +255,7 @@ zabbix_export:
             		return {
             			summary: summary,
             			by_country: Object.keys(byCountry).map(function (key) { return byCountry[key]; }),
+            			failed_by_user: Object.keys(failedByUser).map(function (key) { return { user: key, count: failedByUser[key] }; }),
             			events: events
             		};
             	}
@@ -252,11 +269,12 @@ zabbix_export:
             	return JSON.stringify(result);
             }
             catch (error) {
-            	error += (String(error).endsWith('.')) ? '' : '.';
+            	error += (entra.endsWith(error, '.')) ? '' : '.';
             	Zabbix.log(3, '[ Entra ID Sign-ins ] ERROR: ' + error);
             	return JSON.stringify({
             		summary: { total: 0, success: 0, success_non_home: 0, blocked: 0, failed_auth: 0 },
             		by_country: [],
+            		failed_by_user: [],
             		events: [],
             		error: String(error)
             	});
@@ -621,6 +639,56 @@ zabbix_export:
             - type: JSONPATH
               parameters:
                 - $.by_country
+        - uuid: f6995ff7cc4741a0b5b74f4fa421115e
+          name: 'Sign-ins: User discovery (failed logons)'
+          type: DEPENDENT
+          key: signin.user.discovery
+          delay: '0'
+          description: 'Descobre contas que tiveram ao menos uma falha de logon na janela de coleta, independente do país (inclusive dentro de {$SIGNIN.HOME.COUNTRY}). Usado para detectar possível força bruta contra uma conta específica.'
+          item_prototypes:
+            - uuid: 0abbc160c5614259adcef4c282b1ed0f
+              name: 'Sign-ins: Failed logon attempts for {#USER}'
+              type: DEPENDENT
+              key: 'signin.user.failed_auth[{#USER}]'
+              delay: '0'
+              value_type: UNSIGNED
+              trends: '0'
+              description: 'Falhas de logon da conta {#USER} na janela de coleta, somando todos os países (inclusive {$SIGNIN.HOME.COUNTRY}).'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.failed_by_user[?(@.user == '{#USER}')].count.first()
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: signin.get
+              tags:
+                - tag: component
+                  value: signin
+                - tag: user
+                  value: '{#USER}'
+              trigger_prototypes:
+                - uuid: a10c9fae37544bcabae179001ce28c6e
+                  expression: 'last(/Microsoft Entra ID Sign-ins by HTTP/signin.user.failed_auth[{#USER}])>={$SIGNIN.USER.FAILED.THRESHOLD}'
+                  name: 'Entra ID: possível força bruta contra a conta {#USER}'
+                  opdata: '{ITEM.LASTVALUE1}'
+                  priority: HIGH
+                  description: 'A conta {#USER} teve {ITEM.LASTVALUE1} falhas de logon na janela de coleta, acima do limite configurado em {$SIGNIN.USER.FAILED.THRESHOLD}. Considera tentativas de qualquer país, inclusive {$SIGNIN.HOME.COUNTRY} — diferente do trigger geral de força bruta, este identifica a conta específica sendo atacada.'
+                  manual_close: 'YES'
+                  tags:
+                    - tag: scope
+                      value: security
+                    - tag: user
+                      value: '{#USER}'
+          master_item:
+            key: signin.get
+          lld_macro_paths:
+            - lld_macro: '{#USER}'
+              path: $.user
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.failed_by_user
       tags:
         - tag: class
           value: application
@@ -640,8 +708,7 @@ zabbix_export:
         - macro: '{$MS365.TENANT.ID}'
           description: 'Tenant ID (Directory ID) do Microsoft Entra ID.'
         - macro: '{$SIGNIN.ALLOWED.DOMAINS}'
-          value: abc.com.br
-          description: 'Domínios de e-mail (userPrincipalName) considerados parte da organização, separados por vírgula (ex.: "abc.com.br,outroabc.com"). Sign-ins de contas fora desses domínios são ignorados completamente — não entram em nenhuma contagem, país ou lista de eventos. Útil para filtrar contatos externos sincronizados como usuário no tenant. Deixe vazio para não filtrar por domínio.'
+          description: 'Domínios de e-mail (userPrincipalName) considerados parte da organização, separados por vírgula (ex.: "arit.com.br,outroarit.com"). Sign-ins de contas fora desses domínios são ignorados completamente — não entram em nenhuma contagem, país ou lista de eventos. Útil para filtrar contatos externos sincronizados como usuário no tenant. Deixe vazio (ou configure diretamente na macro do host) para não filtrar por domínio.'
         - macro: '{$SIGNIN.FAILED.THRESHOLD}'
           value: '20'
           description: 'Quantidade de falhas de logon na janela de coleta a partir da qual um alerta de possível força bruta é disparado.'
@@ -651,6 +718,9 @@ zabbix_export:
         - macro: '{$SIGNIN.LOOKBACK.MINUTES}'
           value: '20'
           description: 'Janela de tempo (em minutos) consultada a cada coleta. Recomenda-se um valor levemente maior que o intervalo de coleta do item signin.get, para evitar lacunas por atraso de replicação do Microsoft Graph.'
+        - macro: '{$SIGNIN.USER.FAILED.THRESHOLD}'
+          value: '3'
+          description: 'Quantidade de falhas de logon de uma mesma conta, na janela de coleta, a partir da qual um alerta de possível força bruta contra aquela conta específica é disparado. Considera qualquer país, inclusive {$SIGNIN.HOME.COUNTRY}. Diferente de {$SIGNIN.FAILED.THRESHOLD}, que é um total agregado de todas as contas.'
         - macro: '{$SIGNIN.TIMEZONE.OFFSET}'
           value: '-3'
           description: 'Diferença em horas em relação ao UTC, usada apenas para exibir o campo "time_local" nos itens de detalhe de eventos (signin.events.*). O Microsoft Graph sempre retorna os horários em UTC; isso não afeta a consulta à API, só a exibição. Padrão -3 (horário de Brasília, sem horário de verão desde 2019).'

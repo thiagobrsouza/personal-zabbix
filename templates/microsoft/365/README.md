@@ -43,6 +43,7 @@ origem diferentes do país configurado como confiável, com contadores e alertas
 | `signin.success.non_home` | Logins bem-sucedidos fora do país confiável. |
 | `signin.events.blocked` / `signin.events.failed_auth` / `signin.events.success_non_home` | Detalhe (JSON) de cada evento: conta, IP, país, horário (UTC e local). |
 | `signin.country.discovery` (LLD) | Descoberta automática de países de origem fora do confiável, com contadores e triggers por país. |
+| `signin.user.discovery` (LLD) | Descoberta automática de contas com falha de logon na janela de coleta, somando qualquer país (inclusive o confiável), com trigger de possível força bruta por conta. |
 
 ## Triggers
 
@@ -51,6 +52,7 @@ origem diferentes do país configurado como confiável, com contadores e alertas
 - Login bem-sucedido fora do país confiável (severidade HIGH).
 - Tentativas bloqueadas por Conditional Access.
 - Alto volume de falhas de logon (possível força bruta) — geral e por país.
+- Possível força bruta contra uma conta específica (3+ falhas da mesma conta na janela, qualquer país, inclusive o confiável).
 
 ## Limitações conhecidas
 

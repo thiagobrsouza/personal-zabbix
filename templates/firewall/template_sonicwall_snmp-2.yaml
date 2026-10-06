@@ -1,0 +1,979 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+  - uuid: 36bff6c29af64692839d077febfc7079
+    name: Templates/Network devices
+  templates:
+  - uuid: 9626edb3522f4c05a34bba47c98ecc49
+    template: SonicWall by SNMP
+    name: SonicWall by SNMP
+    description: |-
+      Template SonicWall (SonicOS 6.5/7/8) via SNMP. Fase 1: inventário, CPU/RAM, conexões, interfaces/VLANs e túneis VPN IPsec.
+
+      Gerado do zero; UUIDs estáveis para reimportação.
+    groups:
+    - name: Templates/Network devices
+    items:
+    - uuid: 0937aea259794b669283a752932142de
+      name: Disponibilidade SNMP
+      type: INTERNAL
+      key: zabbix[host,snmp,available]
+      history: 7d
+      valuemap:
+        name: zabbix.host.available
+      tags:
+      - tag: component
+        value: health
+      triggers:
+      - uuid: 9b4ce39fde2c4e7bbce7c8b815c9208c
+        expression: max(/SonicWall by SNMP/zabbix[host,snmp,available],{$SNMP.TIMEOUT})=0
+        name: 'SonicWall: sem coleta SNMP há {$SNMP.TIMEOUT}'
+        priority: HIGH
+        description: O Zabbix não recebe respostas SNMP. Verifique conectividade, community/credenciais v3 e se o SNMP está habilitado na interface/zona de origem.
+        tags:
+        - tag: scope
+          value: availability
+    - uuid: 8a061fc8fca24d189b500fecb84d1633
+      name: Descrição do sistema
+      type: SNMP_AGENT
+      snmp_oid: get[1.3.6.1.2.1.1.1.0]
+      key: system.descr
+      delay: 1h
+      history: 7d
+      trends: '0'
+      value_type: CHAR
+      preprocessing:
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1d
+      tags:
+      - tag: component
+        value: system
+    - uuid: 4ff5f04b39e94faaa576868a07414456
+      name: Nome do sistema
+      type: SNMP_AGENT
+      snmp_oid: get[1.3.6.1.2.1.1.5.0]
+      key: system.name
+      delay: 1h
+      history: 7d
+      trends: '0'
+      value_type: CHAR
+      inventory_link: NAME
+      preprocessing:
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1d
+      tags:
+      - tag: component
+        value: system
+    - uuid: 9f9a59514fb64e3dae76a49c894bc4d5
+      name: Uptime
+      type: SNMP_AGENT
+      snmp_oid: get[1.3.6.1.2.1.1.3.0]
+      key: system.uptime
+      delay: 1m
+      history: 7d
+      units: uptime
+      preprocessing:
+      - type: MULTIPLIER
+        parameters:
+        - '0.01'
+      tags:
+      - tag: component
+        value: system
+      triggers:
+      - uuid: 0f175b34abb74070963089c6c8dfda1c
+        expression: last(/SonicWall by SNMP/system.uptime)<10m
+        name: 'SonicWall: equipamento reiniciado (uptime < 10m)'
+        priority: WARNING
+        manual_close: 'YES'
+        tags:
+        - tag: scope
+          value: availability
+    - uuid: be2f320e5fcb4ba59a393c95e271b2b3
+      name: Modelo
+      type: DEPENDENT
+      key: snwl.model
+      delay: '0'
+      history: 7d
+      trends: '0'
+      value_type: CHAR
+      inventory_link: MODEL
+      master_item:
+        key: system.descr
+      preprocessing:
+      - type: REGEX
+        parameters:
+        - (?i)^sonicwall\s+(.+?)\s*\(
+        - \1
+      tags:
+      - tag: component
+        value: inventory
+    - uuid: 851e3d3d2e5847d2be8770512b50bbee
+      name: Versão do SonicOS
+      type: DEPENDENT
+      key: snwl.firmware
+      delay: '0'
+      history: 30d
+      trends: '0'
+      value_type: CHAR
+      inventory_link: OS
+      master_item:
+        key: system.descr
+      preprocessing:
+      - type: REGEX
+        parameters:
+        - (\d+\.\d+[\w.\-]*)\)?\s*$
+        - SonicOS \1
+      tags:
+      - tag: component
+        value: inventory
+      triggers:
+      - uuid: 1c5e18def87b4ffb9d8b598c534b5e85
+        expression: last(/SonicWall by SNMP/snwl.firmware,#1)<>last(/SonicWall by SNMP/snwl.firmware,#2) and length(last(/SonicWall by SNMP/snwl.firmware))>0
+        name: 'SonicWall: versão do SonicOS mudou (atual: {ITEM.VALUE})'
+        priority: INFO
+        manual_close: 'YES'
+        tags:
+        - tag: scope
+          value: notice
+    - uuid: 7a995831ad1141e2ac0b04adc99c9ae8
+      name: Número de série
+      type: SNMP_AGENT
+      snmp_oid: get[1.3.6.1.4.1.8741.2.1.1.2.0]
+      key: snwl.serial
+      delay: 1h
+      history: 30d
+      trends: '0'
+      value_type: CHAR
+      inventory_link: SERIALNO_A
+      description: SONICWALL-COMMON-MIB::snwlSysSerialNumber
+      preprocessing:
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1d
+      tags:
+      - tag: component
+        value: inventory
+      triggers:
+      - uuid: 5cb12c00fd6b41f9bac40fc3e7a65699
+        expression: last(/SonicWall by SNMP/snwl.serial,#1)<>last(/SonicWall by SNMP/snwl.serial,#2) and length(last(/SonicWall by SNMP/snwl.serial))>0
+        name: 'SonicWall: número de série mudou (troca de equipamento ou failover HA?)'
+        priority: INFO
+        manual_close: 'YES'
+        tags:
+        - tag: scope
+          value: notice
+    - uuid: dfb16b7d34a0465b99388e986367131a
+      name: Utilização de CPU
+      type: SNMP_AGENT
+      snmp_oid: get[1.3.6.1.4.1.8741.1.3.1.3.0]
+      key: snwl.cpu.util
+      delay: 1m
+      history: 7d
+      value_type: FLOAT
+      units: '%'
+      description: sonicCurrentCPUUtil
+      tags:
+      - tag: component
+        value: cpu
+      triggers:
+      - uuid: 12ed09b2a249450d9e24d450c0ea36cc
+        expression: min(/SonicWall by SNMP/snwl.cpu.util,5m)>{$SNWL.CPU.UTIL.CRIT}
+        name: 'SonicWall: CPU alta (> {$SNWL.CPU.UTIL.CRIT}% por 5m)'
+        priority: AVERAGE
+        opdata: 'Atual: {ITEM.LASTVALUE1}'
+        tags:
+        - tag: scope
+          value: performance
+    - uuid: 345698fe33cc47c598250ecf7800589d
+      name: Utilização de memória
+      type: SNMP_AGENT
+      snmp_oid: get[1.3.6.1.4.1.8741.1.3.1.4.0]
+      key: snwl.mem.util
+      delay: 1m
+      history: 7d
+      value_type: FLOAT
+      units: '%'
+      description: sonicCurrentRAMUtil
+      tags:
+      - tag: component
+        value: memory
+      triggers:
+      - uuid: 5733b534098a47629378db640c590384
+        expression: min(/SonicWall by SNMP/snwl.mem.util,5m)>{$SNWL.MEM.UTIL.MAX}
+        name: 'SonicWall: memória alta (> {$SNWL.MEM.UTIL.MAX}% por 5m)'
+        priority: AVERAGE
+        opdata: 'Atual: {ITEM.LASTVALUE1}'
+        tags:
+        - tag: scope
+          value: capacity
+    - uuid: a0f453c15233445d9f5ecc7e6e71e666
+      name: 'Conexões: máximo suportado'
+      type: SNMP_AGENT
+      snmp_oid: get[1.3.6.1.4.1.8741.1.3.1.1.0]
+      key: snwl.conn.max
+      delay: 1h
+      history: 7d
+      description: sonicMaxConnCacheEntries
+      preprocessing:
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1d
+      tags:
+      - tag: component
+        value: connections
+    - uuid: d12902c844844923965ce0a780399186
+      name: 'Conexões: atuais'
+      type: SNMP_AGENT
+      snmp_oid: get[1.3.6.1.4.1.8741.1.3.1.2.0]
+      key: snwl.conn.current
+      delay: 1m
+      history: 7d
+      description: sonicCurrentConnCacheEntries
+      tags:
+      - tag: component
+        value: connections
+    - uuid: eeb5fb622b0441e6852f89fe83fc0bca
+      name: 'Conexões: ocupação da tabela'
+      type: CALCULATED
+      key: snwl.conn.util
+      delay: 1m
+      history: 7d
+      value_type: FLOAT
+      units: '%'
+      params: 100*last(//snwl.conn.current)/last(//snwl.conn.max)
+      tags:
+      - tag: component
+        value: connections
+      triggers:
+      - uuid: bb5400523d5143a2b9b372975d63e11b
+        expression: min(/SonicWall by SNMP/snwl.conn.util,5m)>{$SNWL.CONN.UTIL.WARN}
+        name: 'SonicWall: tabela de conexões acima de {$SNWL.CONN.UTIL.WARN}%'
+        priority: WARNING
+        description: Tabela de conexões perto do limite. Pode indicar crescimento real, scan/DoS ou timeouts de sessão mal ajustados.
+        opdata: 'Atual: {ITEM.LASTVALUE1}'
+        tags:
+        - tag: scope
+          value: capacity
+    - uuid: b9a9d73bbe3c471e926cf314ab8fbde5
+      name: 'Interfaces: walk SNMP'
+      type: SNMP_AGENT
+      snmp_oid: walk[1.3.6.1.2.1.2.2.1,1.3.6.1.2.1.31.1.1.1]
+      key: net.if.walk
+      delay: 1m
+      history: '0'
+      trends: '0'
+      value_type: TEXT
+      description: Coleta em lote de ifTable + ifXTable. Item mestre dos itens de interface.
+      tags:
+      - tag: component
+        value: raw
+    - uuid: 785a8835cc1c43beb6f5fc68c690ed06
+      name: 'VPN: walk da tabela de SAs'
+      type: SNMP_AGENT
+      snmp_oid: walk[1.3.6.1.4.1.8741.1.3.2.1.1.1]
+      key: snwl.vpn.walk
+      delay: 1m
+      history: '0'
+      trends: '0'
+      value_type: TEXT
+      description: 'sonicSAStatTable: uma linha por SA IPsec ativa.'
+      tags:
+      - tag: component
+        value: raw
+    - uuid: fbab9b1b6f914949bdcedeb95ed48a54
+      name: 'VPN: túneis agregados (JSON)'
+      type: DEPENDENT
+      key: snwl.vpn.json
+      delay: '0'
+      history: '0'
+      trends: '0'
+      value_type: TEXT
+      master_item:
+        key: snwl.vpn.walk
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          // Agrega a sonicSAStatTable por túnel (várias SAs por política, índices mudam a cada rekey)
+          // Colunas: 2=peer, 3/4=origem início/fim, 5/6=destino início/fim, 8-11=contadores, 14=nome (sonicSAStatUserName)
+          var lines = value.split(/\r?\n/), sa = {}, out = {};
+          var re = /^\.?1\.3\.6\.1\.4\.1\.8741\.1\.3\.2\.1\.1\.1\.(\d+)\.(\d+)\s*=\s*(?:[A-Za-z0-9\-]+:\s*)?(.*)$/;
+          var cols = { '2': 'peer', '3': 'sb', '4': 'se', '5': 'db', '6': 'de',
+                       '8': 'encp', '9': 'encb', '10': 'decp', '11': 'decb', '14': 'name' };
+          var isIp = /^\d{1,3}(\.\d{1,3}){3}$/;
+
+          function range(b, e) {
+              if (!b) return '';
+              if (!e || e === b) return b;
+              // converte faixa início-fim em CIDR quando for um bloco exato
+              function n(ip) { var p = ip.split('.'); return ((+p[0] << 24) >>> 0) + (+p[1] << 16) + (+p[2] << 8) + (+p[3]); }
+              var size = n(e) - n(b) + 1;
+              if (size > 0 && (size & (size - 1)) === 0 && n(b) % size === 0) {
+                  return b + '/' + (32 - Math.round(Math.log(size) / Math.LN2));
+              }
+              return b + '-' + e;
+          }
+
+          for (var i = 0; i < lines.length; i++) {
+              var m = re.exec(lines[i]);
+              if (!m || !cols[m[1]]) continue;
+              if (!sa[m[2]]) sa[m[2]] = {};
+              sa[m[2]][cols[m[1]]] = m[3].replace(/^"|"$/g, '').trim();
+          }
+          for (var idx in sa) {
+              var s = sa[idx];
+              // nome "real" só quando o firewall entrega algo diferente do IP do peer
+              var realName = (s.name && s.name !== s.peer && !isIp.test(s.name)) ? s.name : '';
+              var key = realName || s.peer || s.name || ('SA ' + idx);
+              if (!out[key]) out[key] = { name: realName, sas: 0, peers: [], local: [], remote: [],
+                                          enc_bytes: 0, dec_bytes: 0, enc_pkts: 0, dec_pkts: 0 };
+              var o = out[key];
+              o.sas++;
+              if (s.peer && o.peers.indexOf(s.peer) < 0) o.peers.push(s.peer);
+              var l = range(s.sb, s.se), r = range(s.db, s.de);
+              if (l && o.local.indexOf(l) < 0) o.local.push(l);
+              if (r && o.remote.indexOf(r) < 0) o.remote.push(r);
+              o.enc_bytes += parseFloat(s.encb) || 0;
+              o.dec_bytes += parseFloat(s.decb) || 0;
+              o.enc_pkts += parseFloat(s.encp) || 0;
+              o.dec_pkts += parseFloat(s.decp) || 0;
+          }
+          return JSON.stringify(out);
+      tags:
+      - tag: component
+        value: raw
+    - uuid: ce8b3439f7e9401f9003245081a57aa3
+      name: 'VPN: total de SAs ativas'
+      type: DEPENDENT
+      key: snwl.vpn.sa.total
+      delay: '0'
+      history: 7d
+      master_item:
+        key: snwl.vpn.json
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          var data = JSON.parse(value), n = 0;
+          for (var k in data) n += data[k].sas;
+          return n;
+      tags:
+      - tag: component
+        value: vpn
+    discovery_rules:
+    - uuid: d7071833f0fb4a7396a4e4178be6f8c6
+      name: Descoberta de interfaces e VLANs
+      type: DEPENDENT
+      key: net.if.discovery
+      delay: '0'
+      master_item:
+        key: net.if.walk
+      description: 'Descobre interfaces físicas e sub-interfaces VLAN (ex.: X0:V10). Interfaces VLAN recebem a tag interface_kind=vlan.'
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#IFNAME}'
+          value: '{$NET.IF.IFNAME.MATCHES}'
+          formulaid: A
+        - macro: '{#IFNAME}'
+          value: '{$NET.IF.IFNAME.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: B
+        - macro: '{#IFADMINSTATUS}'
+          value: '{$NET.IF.IFADMINSTATUS.MATCHES}'
+          formulaid: C
+        - macro: '{#IFTYPE}'
+          value: '{$NET.IF.IFTYPE.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: D
+        - macro: '{#IFKIND}'
+          value: '{$NET.IF.KIND.MATCHES}'
+          formulaid: E
+      lifetime: 7d
+      enabled_lifetime_type: DISABLE_NEVER
+      item_prototypes:
+      - uuid: 6dd8bfd052764051aa9781ae5f0fd268
+        name: 'Interface {#IFNAME}({#IFALIAS}): tráfego de entrada'
+        key: net.if.in[{#SNMPINDEX}]
+        value_type: FLOAT
+        units: bps
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - 1.3.6.1.2.1.31.1.1.1.6.{#SNMPINDEX}
+          - '0'
+        - type: CHANGE_PER_SECOND
+          parameters:
+          - ''
+        - type: MULTIPLIER
+          parameters:
+          - '8'
+        tags:
+        - tag: component
+          value: network
+        - tag: interface
+          value: '{#IFNAME}'
+        - tag: interface_kind
+          value: '{#IFKIND}'
+        type: DEPENDENT
+        delay: '0'
+        history: 7d
+        master_item:
+          key: net.if.walk
+      - uuid: 9555ac9bc9c94a37a25e2a34c4e4b45f
+        name: 'Interface {#IFNAME}({#IFALIAS}): tráfego de saída'
+        key: net.if.out[{#SNMPINDEX}]
+        value_type: FLOAT
+        units: bps
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - 1.3.6.1.2.1.31.1.1.1.10.{#SNMPINDEX}
+          - '0'
+        - type: CHANGE_PER_SECOND
+          parameters:
+          - ''
+        - type: MULTIPLIER
+          parameters:
+          - '8'
+        tags:
+        - tag: component
+          value: network
+        - tag: interface
+          value: '{#IFNAME}'
+        - tag: interface_kind
+          value: '{#IFKIND}'
+        type: DEPENDENT
+        delay: '0'
+        history: 7d
+        master_item:
+          key: net.if.walk
+      - uuid: 25f03386be294e14a039fd2dc867e603
+        name: 'Interface {#IFNAME}({#IFALIAS}): velocidade'
+        key: net.if.speed[{#SNMPINDEX}]
+        units: bps
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - 1.3.6.1.2.1.31.1.1.1.15.{#SNMPINDEX}
+          - '0'
+        - type: MULTIPLIER
+          parameters:
+          - '1000000'
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        tags:
+        - tag: component
+          value: network
+        - tag: interface
+          value: '{#IFNAME}'
+        - tag: interface_kind
+          value: '{#IFKIND}'
+        type: DEPENDENT
+        delay: '0'
+        history: 7d
+        master_item:
+          key: net.if.walk
+        trends: '0'
+      - uuid: b5831935e7a742d79254558ffa5b063d
+        name: 'Interface {#IFNAME}({#IFALIAS}): status operacional'
+        key: net.if.status[{#SNMPINDEX}]
+        valuemap:
+          name: IF-MIB::ifOperStatus
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - 1.3.6.1.2.1.2.2.1.8.{#SNMPINDEX}
+          - '0'
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        tags:
+        - tag: component
+          value: network
+        - tag: interface
+          value: '{#IFNAME}'
+        - tag: interface_kind
+          value: '{#IFKIND}'
+        trigger_prototypes:
+        - uuid: afd343c4068248baa099feddaab2b5fa
+          expression: '{$IFCONTROL:"{#IFNAME}"}=1 and last(/SonicWall by SNMP/net.if.status[{#SNMPINDEX}])=2 and (last(/SonicWall by SNMP/net.if.status[{#SNMPINDEX}],#1)<>last(/SonicWall by SNMP/net.if.status[{#SNMPINDEX}],#2))'
+          recovery_mode: RECOVERY_EXPRESSION
+          recovery_expression: last(/SonicWall by SNMP/net.if.status[{#SNMPINDEX}])<>2 or {$IFCONTROL:"{#IFNAME}"}=0
+          name: 'Interface {#IFNAME}({#IFALIAS}): link down'
+          priority: AVERAGE
+          manual_close: 'YES'
+          description: 'Dispara só quando o status muda para down, para não alertar portas que já estavam desconectadas. Para ignorar uma interface: macro {$IFCONTROL:"X3"}=0.'
+          tags:
+          - tag: scope
+            value: availability
+        type: DEPENDENT
+        delay: '0'
+        history: 7d
+        master_item:
+          key: net.if.walk
+        trends: '0'
+      - uuid: e9054d5eccf944b9b97e6068e214f9e5
+        name: 'Interface {#IFNAME}({#IFALIAS}): erros de entrada'
+        key: net.if.in.errors[{#SNMPINDEX}]
+        value_type: FLOAT
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - 1.3.6.1.2.1.2.2.1.14.{#SNMPINDEX}
+          - '0'
+        - type: CHANGE_PER_SECOND
+          parameters:
+          - ''
+        tags:
+        - tag: component
+          value: network
+        - tag: interface
+          value: '{#IFNAME}'
+        - tag: interface_kind
+          value: '{#IFKIND}'
+        type: DEPENDENT
+        delay: '0'
+        history: 7d
+        master_item:
+          key: net.if.walk
+      - uuid: e88919f6c3f14f18b31d5560d28b1aa3
+        name: 'Interface {#IFNAME}({#IFALIAS}): erros de saída'
+        key: net.if.out.errors[{#SNMPINDEX}]
+        value_type: FLOAT
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - 1.3.6.1.2.1.2.2.1.20.{#SNMPINDEX}
+          - '0'
+        - type: CHANGE_PER_SECOND
+          parameters:
+          - ''
+        tags:
+        - tag: component
+          value: network
+        - tag: interface
+          value: '{#IFNAME}'
+        - tag: interface_kind
+          value: '{#IFKIND}'
+        type: DEPENDENT
+        delay: '0'
+        history: 7d
+        master_item:
+          key: net.if.walk
+      - uuid: e2af27b5146b41528192a6c05a79ef86
+        name: 'Interface {#IFNAME}({#IFALIAS}): descartes de entrada'
+        key: net.if.in.discards[{#SNMPINDEX}]
+        value_type: FLOAT
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - 1.3.6.1.2.1.2.2.1.13.{#SNMPINDEX}
+          - '0'
+        - type: CHANGE_PER_SECOND
+          parameters:
+          - ''
+        tags:
+        - tag: component
+          value: network
+        - tag: interface
+          value: '{#IFNAME}'
+        - tag: interface_kind
+          value: '{#IFKIND}'
+        type: DEPENDENT
+        delay: '0'
+        history: 7d
+        master_item:
+          key: net.if.walk
+      - uuid: 342dfd6ec82241998041a25fd476e0b9
+        name: 'Interface {#IFNAME}({#IFALIAS}): descartes de saída'
+        key: net.if.out.discards[{#SNMPINDEX}]
+        value_type: FLOAT
+        preprocessing:
+        - type: SNMP_WALK_VALUE
+          parameters:
+          - 1.3.6.1.2.1.2.2.1.19.{#SNMPINDEX}
+          - '0'
+        - type: CHANGE_PER_SECOND
+          parameters:
+          - ''
+        tags:
+        - tag: component
+          value: network
+        - tag: interface
+          value: '{#IFNAME}'
+        - tag: interface_kind
+          value: '{#IFKIND}'
+        type: DEPENDENT
+        delay: '0'
+        history: 7d
+        master_item:
+          key: net.if.walk
+      trigger_prototypes:
+      - uuid: a0960b1d171d4228bd94d1bee056c8ee
+        expression: avg(/SonicWall by SNMP/net.if.in[{#SNMPINDEX}],15m)>({$IF.UTIL.MAX:"{#IFNAME}"}/100)*last(/SonicWall by SNMP/net.if.speed[{#SNMPINDEX}]) and last(/SonicWall by SNMP/net.if.speed[{#SNMPINDEX}])>0
+        recovery_mode: RECOVERY_EXPRESSION
+        recovery_expression: avg(/SonicWall by SNMP/net.if.in[{#SNMPINDEX}],15m)<(({$IF.UTIL.MAX:"{#IFNAME}"}-5)/100)*last(/SonicWall by SNMP/net.if.speed[{#SNMPINDEX}])
+        name: 'Interface {#IFNAME}({#IFALIAS}): entrada acima de {$IF.UTIL.MAX:"{#IFNAME}"}% da banda'
+        opdata: 'Entrada: {ITEM.LASTVALUE1}, velocidade: {ITEM.LASTVALUE2}'
+        priority: WARNING
+        manual_close: 'YES'
+        tags:
+        - tag: scope
+          value: performance
+      - uuid: 4b30a1a5a255435aba9439f896be8cce
+        expression: avg(/SonicWall by SNMP/net.if.out[{#SNMPINDEX}],15m)>({$IF.UTIL.MAX:"{#IFNAME}"}/100)*last(/SonicWall by SNMP/net.if.speed[{#SNMPINDEX}]) and last(/SonicWall by SNMP/net.if.speed[{#SNMPINDEX}])>0
+        recovery_mode: RECOVERY_EXPRESSION
+        recovery_expression: avg(/SonicWall by SNMP/net.if.out[{#SNMPINDEX}],15m)<(({$IF.UTIL.MAX:"{#IFNAME}"}-5)/100)*last(/SonicWall by SNMP/net.if.speed[{#SNMPINDEX}])
+        name: 'Interface {#IFNAME}({#IFALIAS}): saída acima de {$IF.UTIL.MAX:"{#IFNAME}"}% da banda'
+        opdata: 'Saída: {ITEM.LASTVALUE1}, velocidade: {ITEM.LASTVALUE2}'
+        priority: WARNING
+        manual_close: 'YES'
+        tags:
+        - tag: scope
+          value: performance
+      - uuid: 938297d2427d4c2c909d904b92f2c9a1
+        expression: min(/SonicWall by SNMP/net.if.in.errors[{#SNMPINDEX}],5m)>{$IF.ERRORS.WARN:"{#IFNAME}"} or min(/SonicWall by SNMP/net.if.out.errors[{#SNMPINDEX}],5m)>{$IF.ERRORS.WARN:"{#IFNAME}"}
+        recovery_mode: RECOVERY_EXPRESSION
+        recovery_expression: max(/SonicWall by SNMP/net.if.in.errors[{#SNMPINDEX}],5m)<{$IF.ERRORS.WARN:"{#IFNAME}"}*0.8 and max(/SonicWall by SNMP/net.if.out.errors[{#SNMPINDEX}],5m)<{$IF.ERRORS.WARN:"{#IFNAME}"}*0.8
+        name: 'Interface {#IFNAME}({#IFALIAS}): taxa alta de erros'
+        opdata: 'Entrada: {ITEM.LASTVALUE1}/s, saída: {ITEM.LASTVALUE2}/s'
+        priority: WARNING
+        manual_close: 'YES'
+        description: Erros físicos costumam indicar cabo, SFP, duplex ou porta do switch com problema.
+        tags:
+        - tag: scope
+          value: performance
+      graph_prototypes:
+      - uuid: 57b978453fe54a169a2189d3164b718f
+        name: 'Interface {#IFNAME}({#IFALIAS}): tráfego'
+        graph_items:
+        - drawtype: GRADIENT_LINE
+          color: 1A7C11
+          item:
+            host: SonicWall by SNMP
+            key: net.if.in[{#SNMPINDEX}]
+        - sortorder: '1'
+          drawtype: BOLD_LINE
+          color: 2774A4
+          item:
+            host: SonicWall by SNMP
+            key: net.if.out[{#SNMPINDEX}]
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          // LLD de interfaces a partir do walk de ifTable + ifXTable
+          var lines = value.split(/\r?\n/), rows = {}, out = [];
+          var re = /^\.?1\.3\.6\.1\.2\.1\.(2\.2\.1|31\.1\.1\.1)\.(\d+)\.(\d+)\s*=\s*(?:[A-Za-z0-9\-]+:\s*)?(.*)$/;
+          var cols = {
+              '2.2.1.2': 'descr', '2.2.1.3': 'type', '2.2.1.7': 'admin',
+              '31.1.1.1.1': 'name', '31.1.1.1.18': 'alias'
+          };
+          for (var i = 0; i < lines.length; i++) {
+              var m = re.exec(lines[i]);
+              if (!m) continue;
+              var field = cols[m[1] + '.' + m[2]];
+              if (!field) continue;
+              var v = m[4].replace(/^"|"$/g, '');
+              if (!rows[m[3]]) rows[m[3]] = {};
+              rows[m[3]][field] = v;
+          }
+          for (var idx in rows) {
+              var r = rows[idx];
+              var name = r.name || r.descr || ('if' + idx);
+              var vlan = /:V(\d+)$/i.exec(name);
+              out.push({
+                  '{#SNMPINDEX}': idx,
+                  '{#IFNAME}': name,
+                  '{#IFDESCR}': r.descr || '',
+                  '{#IFALIAS}': r.alias || '',
+                  '{#IFTYPE}': r.type || '',
+                  '{#IFADMINSTATUS}': r.admin || '',
+                  '{#IFKIND}': vlan ? 'vlan' : 'physical',
+                  '{#VLANID}': vlan ? vlan[1] : '',
+                  '{#IFPARENT}': vlan ? name.split(':')[0] : name
+              });
+          }
+          out.sort(function (a, b) { return parseInt(a['{#SNMPINDEX}'], 10) - parseInt(b['{#SNMPINDEX}'], 10); });
+          return JSON.stringify(out);
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+    - uuid: 56de4d028899447296f895e64a74b36f
+      name: Descoberta de túneis VPN IPsec
+      type: DEPENDENT
+      key: snwl.vpn.discovery
+      delay: '0'
+      master_item:
+        key: snwl.vpn.json
+      description: Agrupa as SAs pelo nome do túnel. Itens de túneis perdidos NÃO são desabilitados, para o alerta de queda continuar funcionando até {$SNWL.VPN.LLD.LIFETIME}.
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#VPN.NAME}'
+          value: '{$SNWL.VPN.NAME.MATCHES}'
+          formulaid: A
+        - macro: '{#VPN.NAME}'
+          value: '{$SNWL.VPN.NAME.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: B
+        - macro: '{#VPN.LABEL}'
+          value: '{$SNWL.VPN.NAME.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: C
+      lifetime: '{$SNWL.VPN.LLD.LIFETIME}'
+      enabled_lifetime_type: DISABLE_NEVER
+      item_prototypes:
+      - uuid: 930b145b78a04fcd8ca9a11ae454cc3e
+        name: 'VPN {#VPN.LABEL}: SAs ativas'
+        key: snwl.vpn.sas["{#VPN.NAME}"]
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $['{#VPN.NAME}'].sas
+          error_handler: CUSTOM_VALUE
+          error_handler_params: '0'
+        tags: &id001
+        - tag: component
+          value: vpn
+        - tag: vpn
+          value: '{#VPN.LABEL}'
+        - tag: vpn_peer
+          value: '{#VPN.PEER}'
+        trigger_prototypes:
+        - uuid: 0c99ae44d4864d4db1a46b6d7fbc6af7
+          expression: max(/SonicWall by SNMP/snwl.vpn.sas["{#VPN.NAME}"],{$SNWL.VPN.DOWN.TIME})=0 and {$SNWL.VPN.CONTROL:"{#VPN.NAME}"}=1
+          name: 'VPN {#VPN.LABEL}: túnel caiu (peer {#VPN.PEER} | rede remota {#VPN.REMOTE.NET})'
+          priority: HIGH
+          event_name: VPN {#VPN.LABEL} caiu em {HOST.NAME} | peer {#VPN.PEER} | local {#VPN.LOCAL.NET} <-> remota {#VPN.REMOTE.NET}
+          description: |-
+            Nenhuma SA ativa para o túnel há {$SNWL.VPN.DOWN.TIME}.
+
+            Peer: {#VPN.PEER}
+            Rede local: {#VPN.LOCAL.NET}
+            Rede remota: {#VPN.REMOTE.NET}
+
+            Se o nome aparecer como IP, o firewall não expõe o nome da política via SNMP: defina o nome na macro {$SNWL.VPN.NAMES} do host (ex.: 201.17.132.205=MatrizxFilial).
+            Para ignorar o túnel: {$SNWL.VPN.CONTROL:"{#VPN.NAME}"}=0.
+          tags:
+          - tag: scope
+            value: availability
+        type: DEPENDENT
+        delay: '0'
+        history: 7d
+        master_item:
+          key: snwl.vpn.json
+      - uuid: 9091d487556147d7b82912fb977add76
+        name: 'VPN {#VPN.LABEL}: tráfego recebido (decifrado)'
+        key: snwl.vpn.in["{#VPN.NAME}"]
+        value_type: FLOAT
+        units: bps
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $['{#VPN.NAME}'].dec_bytes
+          error_handler: DISCARD_VALUE
+        - type: CHANGE_PER_SECOND
+          parameters:
+          - ''
+        - type: MULTIPLIER
+          parameters:
+          - '8'
+        tags: *id001
+        type: DEPENDENT
+        delay: '0'
+        history: 7d
+        master_item:
+          key: snwl.vpn.json
+      - uuid: cee6a070d06446ddbf7e4cc2f415caf3
+        name: 'VPN {#VPN.LABEL}: tráfego enviado (cifrado)'
+        key: snwl.vpn.out["{#VPN.NAME}"]
+        value_type: FLOAT
+        units: bps
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $['{#VPN.NAME}'].enc_bytes
+          error_handler: DISCARD_VALUE
+        - type: CHANGE_PER_SECOND
+          parameters:
+          - ''
+        - type: MULTIPLIER
+          parameters:
+          - '8'
+        tags: *id001
+        type: DEPENDENT
+        delay: '0'
+        history: 7d
+        master_item:
+          key: snwl.vpn.json
+      graph_prototypes:
+      - uuid: fc00fd19f0b84a569b6bf834c2c0f447
+        name: 'VPN {#VPN.LABEL}: tráfego'
+        graph_items:
+        - drawtype: GRADIENT_LINE
+          color: 1A7C11
+          item:
+            host: SonicWall by SNMP
+            key: snwl.vpn.in["{#VPN.NAME}"]
+        - sortorder: '1'
+          drawtype: BOLD_LINE
+          color: 2774A4
+          item:
+            host: SonicWall by SNMP
+            key: snwl.vpn.out["{#VPN.NAME}"]
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |
+          // LLD de túneis. {#VPN.NAME} é a identidade (chave dos itens, não muda);
+          // {#VPN.LABEL} é o nome amigável usado em nomes de itens e triggers.
+          // Ordem do rótulo: nome vindo do SNMP > macro {$SNWL.VPN.NAMES} > IP do peer.
+          var data = JSON.parse(value), out = [], map = {};
+          var raw = '{$SNWL.VPN.NAMES}';
+          if (raw.indexOf('{$') !== 0) {
+              raw.split(/[;\n]/).forEach(function (pair) {
+                  var p = pair.split('=');
+                  if (p.length >= 2 && p[0].trim()) map[p[0].trim()] = p.slice(1).join('=').trim();
+              });
+          }
+          function short(list) {
+              list = list.slice().sort();
+              return list.length > 3 ? list.slice(0, 3).join(', ') + ' +' + (list.length - 3) : list.join(', ');
+          }
+          for (var k in data) {
+              var d = data[k];
+              var label = d.name || map[k] || '';
+              for (var i = 0; !label && i < d.peers.length; i++) label = map[d.peers[i]] || '';
+              out.push({
+                  '{#VPN.NAME}': k,
+                  '{#VPN.LABEL}': label || k,
+                  '{#VPN.PEER}': d.peers.slice().sort().join(', '),
+                  '{#VPN.LOCAL.NET}': short(d.local) || 'n/d',
+                  '{#VPN.REMOTE.NET}': short(d.remote) || 'n/d'
+              });
+          }
+          out.sort(function (a, b) { return a['{#VPN.NAME}'] < b['{#VPN.NAME}'] ? -1 : 1; });
+          return JSON.stringify(out);
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+    tags:
+    - tag: class
+      value: network
+    - tag: target
+      value: sonicwall
+    macros:
+    - macro: '{$SNMP.TIMEOUT}'
+      value: 5m
+      description: Tempo sem resposta SNMP até alertar.
+    - macro: '{$SNWL.CPU.UTIL.CRIT}'
+      value: '90'
+      description: Limite de CPU (%).
+    - macro: '{$SNWL.MEM.UTIL.MAX}'
+      value: '90'
+      description: Limite de memória (%).
+    - macro: '{$SNWL.CONN.UTIL.WARN}'
+      value: '80'
+      description: Limite de ocupação da tabela de conexões (%).
+    - macro: '{$IF.UTIL.MAX}'
+      value: '90'
+      description: 'Limite de uso de banda por interface (%). Aceita contexto: {$IF.UTIL.MAX:"X1"}.'
+    - macro: '{$IF.ERRORS.WARN}'
+      value: '2'
+      description: Erros/s por interface. Aceita contexto.
+    - macro: '{$IFCONTROL}'
+      value: '1'
+      description: 'Alertar link down (1) ou não (0). Aceita contexto: {$IFCONTROL:"X5"}=0.'
+    - macro: '{$NET.IF.IFNAME.MATCHES}'
+      value: .*
+      description: Regex de interfaces a descobrir.
+    - macro: '{$NET.IF.IFNAME.NOT_MATCHES}'
+      value: ^$
+      description: Regex de interfaces a ignorar.
+    - macro: '{$NET.IF.IFADMINSTATUS.MATCHES}'
+      value: ^1$
+      description: Só interfaces administrativamente habilitadas (1=up).
+    - macro: '{$NET.IF.IFTYPE.NOT_MATCHES}'
+      value: ^24$
+      description: Tipos ifType a ignorar (24=loopback).
+    - macro: '{$NET.IF.KIND.MATCHES}'
+      value: ^(physical|vlan)$
+      description: Use ^physical$ para não descobrir sub-interfaces VLAN.
+    - macro: '{$SNWL.VPN.NAME.MATCHES}'
+      value: .*
+      description: Regex de túneis VPN a descobrir.
+    - macro: '{$SNWL.VPN.NAME.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: 'Regex de túneis VPN a ignorar (ex.: usuários de GVC).'
+    - macro: '{$SNWL.VPN.CONTROL}'
+      value: '1'
+      description: 'Alertar queda de túnel (1) ou não (0). Aceita contexto: {$SNWL.VPN.CONTROL:"Filial-X"}=0.'
+    - macro: '{$SNWL.VPN.NAMES}'
+      value: ''
+      description: 'Nomes amigáveis para túneis cujo nome o SNMP não entrega. Formato: peer=Nome;peer=Nome (ex.: 201.17.132.205=MatrizxFilial;189.2.2.2=Filial-RJ). Defina no host.'
+    - macro: '{$SNWL.VPN.DOWN.TIME}'
+      value: 3m
+      description: Tempo sem SA ativa para considerar o túnel caído.
+    - macro: '{$SNWL.VPN.LLD.LIFETIME}'
+      value: 30d
+      description: Por quanto tempo manter (e alertar) um túnel que sumiu.
+    valuemaps:
+    - uuid: 7a67742615f9457692b7610e83111100
+      name: IF-MIB::ifOperStatus
+      mappings:
+      - value: '1'
+        newvalue: up
+      - value: '2'
+        newvalue: down
+      - value: '3'
+        newvalue: testing
+      - value: '4'
+        newvalue: unknown
+      - value: '5'
+        newvalue: dormant
+      - value: '6'
+        newvalue: notPresent
+      - value: '7'
+        newvalue: lowerLayerDown
+    - uuid: 0544fa5f8bb44700b38fe2e0b47d1569
+      name: zabbix.host.available
+      mappings:
+      - value: '0'
+        newvalue: não disponível
+      - value: '1'
+        newvalue: disponível
+      - value: '2'
+        newvalue: desconhecido
+  graphs:
+  - uuid: 334944567abe458dbc6e959c52f395a0
+    name: 'SonicWall: CPU e memória'
+    ymin_type_1: FIXED
+    ymax_type_1: FIXED
+    graph_items:
+    - color: F63100
+      item:
+        host: SonicWall by SNMP
+        key: snwl.cpu.util
+    - sortorder: '1'
+      color: 2774A4
+      item:
+        host: SonicWall by SNMP
+        key: snwl.mem.util
+  - uuid: 41058b04244f469680bf47364e859ea6
+    name: 'SonicWall: conexões'
+    graph_items:
+    - drawtype: GRADIENT_LINE
+      color: 1A7C11
+      item:
+        host: SonicWall by SNMP
+        key: snwl.conn.current
+    - sortorder: '1'
+      color: F63100
+      item:
+        host: SonicWall by SNMP
+        key: snwl.conn.max
